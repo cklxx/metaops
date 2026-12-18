@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-meta-ops"
+version = "0.1.0"
+description = "Pure-CPU Meta-operator compute library for running unmodified PyTorch, FSDP2, Megatron, and RL frameworks with zero GPU memory"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "cklxx", email = "q1293822641@gmail.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.5",
+]
+
+[project.optional-dependencies]
+safetensors = [
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.17.1",
+    "safetensors>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
