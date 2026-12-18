@@ -1,0 +1,91 @@
+/* ELF version script matching CUDA 12.x SONAME version tags for LD_PRELOAD interception */
+
+libcudart.so.12 {
+    global:
+        cuda*;
+        __cuda*;
+};
+
+libcublasLt.so.12 {
+    global:
+        cublasLt*;
+};
+
+libcublas.so.12 {
+    global:
+        cublasCreate*;
+        cublasDestroy*;
+        cublasSet*;
+        cublasGet*;
+        cublasGemm*;
+        cublasHgemm*;
+        cublasSgemm*;
+        cublasDgemm*;
+        cublasCgemm*;
+        cublasZgemm*;
+        cublasSgemv*;
+        cublasDgemv*;
+        cublasCgemv*;
+        cublasZgemv*;
+        cublasDot*;
+        cublasSdot*;
+        cublasDdot*;
+        cublasCdot*;
+        cublasZdot*;
+        cublasStrsm*;
+        cublasDtrsm*;
+        cublasCtrsm*;
+        cublasZtrsm*;
+        cublasSgetrf*;
+        cublasDgetrf*;
+        cublasCgetrf*;
+        cublasZgetrf*;
+        cublasSgetrs*;
+        cublasDgetrs*;
+        cublasCgetrs*;
+        cublasZgetrs*;
+        cublasSgels*;
+        cublasDgels*;
+        cublasCgels*;
+        cublasZgels*;
+        cublasSgeqrf*;
+        cublasDgeqrf*;
+        cublasCgeqrf*;
+        cublasZgeqrf*;
+};
+
+libcufile.so.0 {
+    global:
+        cuFile*;
+};
+
+GLIBC_2.2.5 {
+};
+
+GLIBC_2.34 {
+};
+
+METAOPS_CUDA_1.0 {
+    global:
+        cuInit;
+        cuDriverGetVersion;
+        cuDevice*;
+        cuCtx*;
+        cuMem*;
+        cuPointer*;
+        cuModule*;
+        cuLaunch*;
+        cuStream*;
+        cuEvent*;
+        cuGraph*;
+        cuFunc*;
+        cuOccupancy*;
+        cuTensorMap*;
+        cuGetProcAddress*;
+        cuGetError*;
+        nccl*;
+        nvml*;
+        metaops_cuda_*;
+    local:
+        *;
+};

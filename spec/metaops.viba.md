@@ -10,15 +10,92 @@
 
 ### `MetaOpsSession`
 
-一次完整的无卡仿真会话：持有配置、虚拟时钟、拦截分发函数与验证报告。
+一次完整的无卡仿真会话：持有配置、虚拟时钟、上层非原生算子分发函数、可选底层 C `LD_PRELOAD` CUDA 运行时拦截器与验证报告。
 
 ```viba
 MetaOpsSession =
-    Object                  { 一次无卡 GPU 仿真会话 }
-  * $config MetaOpsConfig   { 仿真与拦截全局配置 }
-  * $clock SimulationClock  { 虚拟或节流仿真时钟 }
-  * $dispatch DispatchOp    { 非原生算子 Meta 化分发函数 }
-  * $verify VerifyReport    { 实机 GPU 对齐验收报告 }
+    Object                                {
+                                            一次无卡 GPU 仿真会话
+                                          }
+  * $config MetaOpsConfig                 {
+                                            仿真与拦截全局配置
+                                          }
+  * $clock SimulationClock                {
+                                            虚拟或节流仿真时钟
+                                          }
+  * $dispatch DispatchOp                  {
+                                            非原生算子 Meta 化分发函数
+                                          }
+  * $c_interposer (CudaInterposer | nil)  {
+                                            可选底层 C 拦截器
+                                          }
+  * $verify VerifyReport                  {
+                                            实机 GPU 对齐验收报告
+                                          }
+```
+
+### `CudaInterposer`
+
+底层 C 动态链接库拦截器（`libmetaops_cuda.so`）：通过 `LD_PRELOAD` 与 `dlopen` 重定向拦截未修改 CUDA 二进制对 Driver、Runtime、cuBLASLt、NCCL、cuFile 与 NVML 的调用。
+
+```viba
+CudaInterposer =
+    Object                                {
+                                            C 级 LD_PRELOAD 拦截器
+                                          }
+  * $config CudaInterposerConfig          {
+                                            底层拦截器与虚拟显存配置
+                                          }
+  * $alloc_policy CudaVirtualAllocPolicy  {
+                                            大小块混合虚拟显存策略
+                                          }
+  * $stats CudaInterposerStats            {
+                                            实时拦截计数与仿真耗时
+                                          }
+```
+
+### `CudaInterposerConfig`
+
+启动 `metaops cuda-run` 注入 `libmetaops_cuda.so` 时使用的虚拟硬件与缓冲参数。
+
+```viba
+CudaInterposerConfig =
+    Object                    { C 级 CUDA 拦截器启动配置 }
+  * $profile str              { 虚拟 GPU 硬件代号如 h20 }
+  * $num_gpus int             { 虚拟可见 GPU 数量 }
+  * $small_back_limit int     { 真实 RAM 承载上限字节 }
+  * $ring_mib int             { 落盘环形缓冲大小 MiB }
+  * $redirect_dlopen bool     {
+                                是否重定向 dlopen 到本库
+                              }
+```
+
+### `CudaVirtualAllocPolicy`
+
+混合虚拟显存分配策略：小块张量走真实主存以保证 H2D/D2H 控制面闭环，大块权重与 KV 池走 `MAP_NORESERVE` 零物理页映射并通过有界环缓冲落盘。
+
+```viba
+CudaVirtualAllocPolicy =
+    Oneof
+  | "small_ram_backed"
+  | "large_zero_rss_mmap"
+  | "ring_stream_io"
+```
+
+### `CudaInterposerStats`
+
+由 `metaops_cuda_get_stats` 通过 `ctypes` 导出的底层拦截统计：涵盖核函数发射、cuBLASLt GEMM、NCCL 集合通信、cuFile 真实落盘与仿真微秒耗时。
+
+```viba
+CudaInterposerStats =
+    Object                    { 底层 C 拦截器实时统计 }
+  * $kernel_launches int      { 拦截的核函数发射次数 }
+  * $cublas_gemms int         { 拦截的 cuBLAS 次数 }
+  * $nccl_collectives int     { 拦截的 NCCL 通信次数 }
+  * $cufile_write_bytes int   { cuFile 真实落盘写入字节 }
+  * $cufile_read_bytes int    { cuFile 真实读回字节 }
+  * $virtual_peak_bytes int   { 虚拟显存峰值字节 }
+  * $sim_total_us float       { 底层累计仿真耗时微秒 }
 ```
 
 ### `MetaOpsConfig`

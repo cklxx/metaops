@@ -31,7 +31,7 @@ metaops = "metaops.calibrate_cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-metaops = ["profiles/*.json"]
+metaops = ["profiles/*.json", "csrc/*.c", "csrc/*.h", "csrc/*.map"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

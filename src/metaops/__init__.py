@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 from .config import ClockMode, MetaOpsConfig, get_config, is_meta_paused, pause_meta_modes, update_config
+from .cuda_interposer import (
+    CudaInterposerStats,
+    build_cuda_interposer,
+    cuda_interposer_env,
+    get_cuda_interposer_stats,
+    is_cuda_interposer_active,
+    reset_cuda_interposer_stats,
+    run_with_cuda_interposer,
+)
 from .cost_model import (
     HARDWARE_PROFILES,
     CalibrationProfile,
@@ -88,6 +97,7 @@ __all__ = [
     "CalibrationProfile",
     "CalibrationSample",
     "ClockMode",
+    "CudaInterposerStats",
     "CudaToCpuFunctionMode",
     "FakeScalarDispatchMode",
     "HARDWARE_PROFILES",
@@ -113,12 +123,15 @@ __all__ = [
     "RooflineEstimator",
     "SimulationClock",
     "__version__",
+    "build_cuda_interposer",
     "build_simulation_clock",
     "compute_aten_op_cost",
+    "cuda_interposer_env",
     "de_fake_tree",
     "dtype_name",
     "get_active_clock",
     "get_config",
+    "get_cuda_interposer_stats",
     "get_hardware_profile",
     "get_registered_meta_op_specs",
     "get_registered_meta_ops",
@@ -126,6 +139,7 @@ __all__ = [
     "get_staging_tensor",
     "install_meta_compute_hooks",
     "install_triton_interceptor",
+    "is_cuda_interposer_active",
     "is_meta_paused",
     "load_builtin_calibration",
     "meta_append_paged_kv_cache",
@@ -161,6 +175,8 @@ __all__ = [
     "register_builtin_triton_meta_kernels",
     "register_meta_op",
     "register_triton_meta",
+    "reset_cuda_interposer_stats",
+    "run_with_cuda_interposer",
     "suppress_aten_cost",
     "tensor_nbytes",
     "update_config",

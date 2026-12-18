@@ -447,7 +447,10 @@ def validate_on_gpu(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="metaops", description="MetaOps calibration and validation CLI")
+    parser = argparse.ArgumentParser(
+        prog="metaops",
+        description="MetaOps calibration, GPU validation, and C LD_PRELOAD CUDA interposer CLI",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_cal = sub.add_parser("calibrate", help="Profile GPU micro-benchmarks and write calibration JSON")
@@ -461,7 +464,67 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--iters", type=int, default=25)
     p_val.add_argument("--out", default=None)
 
+    p_build = sub.add_parser("build-cuda-shim", help="Compile libmetaops_cuda.so LD_PRELOAD interposer")
+    p_build.add_argument("--out-dir", default=None, help="Output directory for libmetaops_cuda.so")
+    p_build.add_argument("--force", action="store_true", help="Force rebuild even if up to date")
+    p_build.add_argument("--cc", default=None, help="C compiler binary (default: gcc/cc)")
+    p_build.add_argument(
+        "--soname-shims",
+        action="store_true",
+        help="Also create SONAME symlinks (libcudart.so.12, etc.) under <out-dir>/shims/",
+    )
+
+    p_run = sub.add_parser(
+        "cuda-run",
+        help="Run an unmodified CUDA-built command under LD_PRELOAD=libmetaops_cuda.so",
+    )
+    p_run.add_argument("--gpu", default="h20", help="Target virtual GPU profile (h20/h100/h200/b200)")
+    p_run.add_argument("--num-gpus", type=int, default=8, help="Virtual GPU count reported by cudaGetDeviceCount")
+    p_run.add_argument(
+        "--small-back-limit",
+        type=int,
+        default=4 * 1024 * 1024,
+        help="Allocations <= this byte threshold are backed by real RAM (default: 4 MiB)",
+    )
+    p_run.add_argument("--ring-mib", type=int, default=16, help="Staging ring buffer size in MiB for GDS/D2H")
+    p_run.add_argument("--lib-path", default=None, help="Pre-built libmetaops_cuda.so path")
+    p_run.add_argument("--soname-shims", action="store_true", help="Prepend SONAME shims to LD_LIBRARY_PATH")
+    p_run.add_argument("--trace", action="store_true", help="Enable METAOPS_CUDA_TRACE stderr tracing")
+    p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+
     args = parser.parse_args(argv)
+    if args.cmd == "build-cuda-shim":
+        from .cuda_interposer import build_cuda_interposer
+
+        so_path = build_cuda_interposer(
+            out_dir=args.out_dir,
+            force=args.force,
+            cc=args.cc,
+            build_soname_shims=args.soname_shims,
+        )
+        print(str(so_path))
+        return 0
+
+    if args.cmd == "cuda-run":
+        from .cuda_interposer import run_with_cuda_interposer
+
+        cmd = list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("cuda-run requires a command, e.g. `metaops cuda-run -- python train.py`")
+        res = run_with_cuda_interposer(
+            cmd,
+            lib_path=args.lib_path,
+            gpu_profile=args.gpu,
+            num_gpus=args.num_gpus,
+            small_back_limit=args.small_back_limit,
+            ring_mib=args.ring_mib,
+            trace=args.trace,
+            prepend_soname_shims=args.soname_shims,
+        )
+        return int(res.returncode)
+
     if args.cmd == "calibrate":
         cal = calibrate_on_gpu(gpu_profile=args.gpu, out_path=Path(args.out), iters=args.iters)
         print(

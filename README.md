@@ -22,7 +22,7 @@
 
 > 完整形式化类型规约（遵循 [viba](https://github.com/lixinqi/viba) ADT 与 `viba_lint` 全规则并通过零告警校验）：见 [`spec/metaops.viba.md`](spec/metaops.viba.md)。
 
-`metaops` 采用三层解耦架构：
+`metaops` 采用「**底层 C `LD_PRELOAD` CUDA 运行时拦截 + 上层 Python 非原生算子 Meta 化与校准引擎**」双层互补架构：
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -30,7 +30,17 @@
 └───────────────────────────────────────┬──────────────────────────────────────┘
                                         │
 ┌───────────────────────────────────────▼──────────────────────────────────────┐
-│ 1. 多边界拦截层 (src/metaops/interceptors/)                                   │
+│ 0. 底层 C LD_PRELOAD CUDA 拦截器 (src/metaops/csrc/libmetaops_cuda.so)       │
+│  • 零 Python 侵入直接运行未修改 CUDA 版 PyTorch / sgl_kernel / FlashInfer /   │
+│    CUTLASS TMA / CUDAGraph / NCCL / cuFile（0 MiB 真实显存、纯 CPU 可跑）     │
+│  • 拦截 libcuda / libcudart / libcublasLt / libnccl / libcufile / NVML，并    │
+│    劫持 dlopen@GLIBC_2.2.5/2.34 将 libcuda.so.1 等动态加载重定向至本库        │
+│  • 混合虚拟显存：<= 4 MiB 走真实 RAM（控制面 H2D/D2H 往返）；> 4 MiB 走       │
+│    MAP_NORESERVE 零 RSS 虚拟地址（60 GB 张量仅增 0.00 MiB 物理内存）          │
+│  • cuBLASLt 提取真实 (M,N,K,dtype) 算 Roofline 耗时并回灌 cudaEventElapsedTime│
+│  • cuFileRead/Write 经 16 MiB 环缓冲执行真实 pread/pwrite 落盘压测 NVMe/EFS   │
+├───────────────────────────────────────┬──────────────────────────────────────┤
+│ 1. 上层多边界 Python 拦截层 (src/metaops/interceptors/)                       │
 │  • FakeTensorMode + CudaToCpuFunctionMode + FakeScalarDispatchMode           │
 │    （自动透传真实 CPU 元数据标量，同时安全拦截 FakeTensor 数据依赖标量）        │
 │  • Triton 拦截器 (JITFunction/Autotuner.__getitem__[grid])                    │
@@ -68,6 +78,25 @@
 ---
 
 ## 3. 快速上手
+
+### 3.0 零侵入运行未修改 CUDA 程序（底层 C `LD_PRELOAD` 拦截器）
+
+适合已有 CUDA 版 PyTorch / `sgl_kernel` / `FlashInfer` / `cuFile` 环境、希望一行命令在无卡或 0 MiB 真实显存下直接运行：
+
+```bash
+# 1. 自动编译 libmetaops_cuda.so（仅需 Linux + gcc）
+metaops build-cuda-shim
+
+# 2. 零修改运行任意 CUDA 脚本（默认模拟 8x NVIDIA H20，0 MiB 真实显存）
+metaops cuda-run --gpu h20 --num-gpus 8 -- python your_cuda_workload.py
+```
+
+在脚本内可直接通过 `get_cuda_interposer_stats()` 读取底层拦截计数与仿真耗时：
+
+```python
+from metaops import get_cuda_interposer_stats
+print(get_cuda_interposer_stats().to_dict())
+```
 
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
@@ -198,6 +227,13 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
 
 4. **未修改真实 `miles` `FSDPTrainRayActor` 49.83 GB 全量 `Qwen3-4B` 对齐**：
    - 通过 `ckpt-meta-sim` 接入 `metaops`，在 H20 2 卡实机对比下：`callwatch` Rank 0 `1,627/1,627`、Rank 1 `1,601/1,601`（目标 100% 一致，`stack_jaccard = 0.9980`），全部 `.distcp` 分片与 `rng.pt` **0 B 差**，显存 `38,623 MiB → 0 MiB`。
+
+5. **底层 C `LD_PRELOAD` CUDA 拦截器（`libmetaops_cuda.so`）实机零警告验证**：
+   - 在 `h20b`（`PyTorch 2.11.0+cu129`、`sgl_kernel 0.4.2`、`flashinfer 0.6.11`）且 `CUDA_VISIBLE_DEVICES=""` 下，零 Python 补丁运行 `metaops cuda-run`：
+     - **60 GB 虚拟 CUDA 张量**：主机 RSS 增量 **`0.00 MiB`**，`nvidia-smi` 实卡显存占用 **`0 MiB`**；
+     - **未修改原生算子全通过**：`torch.nn.Linear`（`cudaEventElapsedTime = 0.4056 ms`）、`sgl_kernel.rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`fp8_scaled_mm`（Hopper CUTLASS TMA）、`torch.cuda.CUDAGraph` 捕获/回放、`flashinfer.BatchPrefillWithPagedKVCacheWrapper.plan/run` 全部零告警通过；
+     - **GPUDirect `cuFile` 真实落盘**：64 MiB 虚拟显存张量执行 `cuFileWrite` + `cuFileRead` 真实落盘 67,108,864 B，经 16 MiB 环缓冲主机 RSS 仅增 `17.72 MiB`；
+     - **NCCL 通信仿真**：32 MiB 8-rank `ncclAllReduce` 输出 `171.63 us` Hockney NVLink 耗时。
 
 ---
 
