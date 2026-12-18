@@ -228,12 +228,14 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
 4. **未修改真实 `miles` `FSDPTrainRayActor` 49.83 GB 全量 `Qwen3-4B` 对齐**：
    - 通过 `ckpt-meta-sim` 接入 `metaops`，在 H20 2 卡实机对比下：`callwatch` Rank 0 `1,627/1,627`、Rank 1 `1,601/1,601`（目标 100% 一致，`stack_jaccard = 0.9980`），全部 `.distcp` 分片与 `rng.pt` **0 B 差**，显存 `38,623 MiB → 0 MiB`。
 
-5. **底层 C `LD_PRELOAD` CUDA 拦截器（`libmetaops_cuda.so`）实机零警告验证**：
-   - 在 `h20b`（`PyTorch 2.11.0+cu129`、`sgl_kernel 0.4.2`、`flashinfer 0.6.11`）且 `CUDA_VISIBLE_DEVICES=""` 下，零 Python 补丁运行 `metaops cuda-run`：
-     - **60 GB 虚拟 CUDA 张量**：主机 RSS 增量 **`0.00 MiB`**，`nvidia-smi` 实卡显存占用 **`0 MiB`**；
-     - **未修改原生算子全通过**：`torch.nn.Linear`（`cudaEventElapsedTime = 0.4056 ms`）、`sgl_kernel.rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`fp8_scaled_mm`（Hopper CUTLASS TMA）、`torch.cuda.CUDAGraph` 捕获/回放、`flashinfer.BatchPrefillWithPagedKVCacheWrapper.plan/run` 全部零告警通过；
-     - **GPUDirect `cuFile` 真实落盘**：64 MiB 虚拟显存张量执行 `cuFileWrite` + `cuFileRead` 真实落盘 67,108,864 B，经 16 MiB 环缓冲主机 RSS 仅增 `17.72 MiB`；
-     - **NCCL 通信仿真**：32 MiB 8-rank `ncclAllReduce` 输出 `171.63 us` Hockney NVLink 耗时。
+5. **底层 C `LD_PRELOAD` CUDA 拦截器（`libmetaops_cuda.so`）实机 `callwatch` 栈与时间对齐验证**：
+   - 在空闲 **NVIDIA H20（GPU 6）** 与 `CUDA_VISIBLE_DEVICES=""` 下 `metaops cuda-run`（0 MiB 真实显存、零 Python 补丁）对比运行未修改 `Qwen3-4B` Transformer 层（`torch.nn.Linear` + `sgl_kernel` + `flashinfer`）：
+     - **`callwatch` 调用栈完全对齐**：同卡数配置下 `targets` **809 / 809 完全一致**，完整调用栈 **2,027 / 2,027**（`stack_jaccard = 1.0000`，**0 处调用次数差异**）；
+     - **CUDA Event 逐算子与整层时间对齐**：
+       - Prefill（`B=2, S=1024`）：`qkv_proj` `491.87 vs 509.85 us`（`3.66%`）、`flashinfer` FA3 TMA `218.32 vs 207.34 us`（`5.03%`）、`o_proj` `356.02 vs 343.06 us`（`3.64%`）、`fused_add_rmsnorm` `21.28 vs 21.37 us`（`0.42%`）、`gu_proj` `1500.13 vs 1593.93 us`（`6.25%`）、`down_proj` `814.77 vs 801.71 us`（`1.60%`）、**整层 `3,393.71 vs 3,547.22 us`（`1.045x`, 4.52% APE）**；
+       - Decode（`B=32, Q=1, KV=1024`）：**整层 `241.12 vs 231.70 us`（`0.961x`, 3.91% APE）**；
+     - **墙钟时间对齐（`--paced` 模式）**：连续 20 层 `Qwen3-4B` Prefill 实机墙钟 `67.12 ms`（`3.356 ms/layer`），`metaops cuda-run --paced` 墙钟 **`71.02 ms`**（`3.551 ms/layer`，**`1.058x`**），默认虚拟模式仅 `1.67 ms`；
+     - **零显存与 GPUDirect `cuFile` 真实落盘**：60 GB 虚拟 CUDA 张量主机 RSS 增量 **`0.00 MiB`**、`nvidia-smi` **`0 MiB`**；64 MiB `cuFileWrite`/`cuFileRead` 真实落盘 `67,108,864 B`（经 16 MiB 环缓冲 RSS 仅增 `17.72 MiB`）；32 MiB 8-rank `ncclAllReduce` `171.63 us`。
 
 ---
 

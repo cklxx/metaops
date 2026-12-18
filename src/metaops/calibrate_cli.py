@@ -490,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--lib-path", default=None, help="Pre-built libmetaops_cuda.so path")
     p_run.add_argument("--soname-shims", action="store_true", help="Prepend SONAME shims to LD_LIBRARY_PATH")
     p_run.add_argument("--trace", action="store_true", help="Enable METAOPS_CUDA_TRACE stderr tracing")
+    p_run.add_argument("--paced", action="store_true", help="Pace wall-clock syncs to simulated GPU time")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
     args = parser.parse_args(argv)
@@ -521,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             small_back_limit=args.small_back_limit,
             ring_mib=args.ring_mib,
             trace=args.trace,
+            paced=args.paced,
             prepend_soname_shims=args.soname_shims,
         )
         return int(res.returncode)

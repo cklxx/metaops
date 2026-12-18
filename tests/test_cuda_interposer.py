@@ -227,3 +227,39 @@ def test_ld_preload_subprocess_runner_and_dlopen_redirection(tmp_path: Path) -> 
     )
     assert res.returncode == 0, f"STDOUT={res.stdout}\nSTDERR={res.stderr}"
     assert "SUBPROC_OK" in res.stdout
+
+
+def test_cuda_interposer_paced_wall_clock(tmp_path: Path) -> None:
+    so = build_cuda_interposer(out_dir=tmp_path)
+    code = (
+        "import ctypes, time\n"
+        "lib = ctypes.CDLL(None)\n"
+        "lt = ctypes.c_void_p()\n"
+        "desc = ctypes.c_void_p()\n"
+        "la, lb, lc = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()\n"
+        "assert lib.cublasLtCreate(ctypes.byref(lt)) == 0\n"
+        "assert lib.cublasLtMatmulDescCreate(ctypes.byref(desc), 68, 0) == 0\n"
+        "assert lib.cublasLtMatrixLayoutCreate(ctypes.byref(la), 14, ctypes.c_uint64(2048), ctypes.c_uint64(2560), ctypes.c_int64(2048)) == 0\n"
+        "assert lib.cublasLtMatrixLayoutCreate(ctypes.byref(lb), 14, ctypes.c_uint64(2560), ctypes.c_uint64(19456), ctypes.c_int64(2560)) == 0\n"
+        "assert lib.cublasLtMatrixLayoutCreate(ctypes.byref(lc), 14, ctypes.c_uint64(2048), ctypes.c_uint64(19456), ctypes.c_int64(2048)) == 0\n"
+        "a = ctypes.c_float(1.0); b = ctypes.c_float(0.0)\n"
+        "lib.cudaDeviceSynchronize()\n"
+        "t0 = time.perf_counter()\n"
+        "for _ in range(15):\n"
+        "    assert lib.cublasLtMatmul(lt, desc, ctypes.byref(a), None, la, None, lb, ctypes.byref(b), None, lc, None, lc, None, None, ctypes.c_size_t(0), None) == 0\n"
+        "lib.cudaDeviceSynchronize()\n"
+        "dt_ms = (time.perf_counter() - t0) * 1000.0\n"
+        "# 15 x ~1.59 ms H20 GEMM = ~23.9 ms paced wall time\n"
+        "assert 18.0 <= dt_ms <= 60.0, f'Unexpected paced dt_ms={dt_ms}'\n"
+        "print(f'PACED_OK:{dt_ms:.2f}')\n"
+    )
+    res = run_with_cuda_interposer(
+        [sys.executable, "-c", code],
+        lib_path=so,
+        gpu_profile="h20",
+        num_gpus=1,
+        paced=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"STDOUT={res.stdout}\nSTDERR={res.stderr}"
+    assert "PACED_OK:" in res.stdout

@@ -81,10 +81,52 @@ static size_t g_small_limit = 4ULL * 1024ULL * 1024ULL;
 static size_t g_ring_bytes = 16ULL * 1024ULL * 1024ULL;
 static unsigned char *g_ring_buf = NULL;
 static int g_trace = 0;
+static int g_paced = 0;
+static double g_last_paced_sim_us = 0.0;
+static double g_last_paced_wall_us = 0.0;
 static MetaOpsCudaStats g_stats;
 static __thread int t_current_device = 0;
 static __thread int t_last_error = 0;
 static __thread int t_capture_mode = 0;
+
+/* Thread-local ring of recent Hopper TMA descriptors (from cuTensorMapEncodeTiled) */
+typedef struct TmaDescRecord {
+    int dtype;
+    uint32_t rank;
+    uint64_t dims[5];
+} TmaDescRecord;
+
+#define TMA_RING_MAX 8
+static __thread TmaDescRecord t_tma_ring[TMA_RING_MAX];
+static __thread int t_tma_count = 0;
+
+static double now_monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static void maybe_pace_to_sim_clock(void) {
+    if (!g_paced) return;
+    pthread_mutex_lock(&g_state_mu);
+    double now_wall = now_monotonic_us();
+    double sim_delta = g_stats.sim_total_us - g_last_paced_sim_us;
+    double wall_delta = (g_last_paced_wall_us > 0.0) ? (now_wall - g_last_paced_wall_us) : 0.0;
+    g_last_paced_sim_us = g_stats.sim_total_us;
+    double sleep_us = sim_delta - wall_delta;
+    if (sleep_us > 50.0) {
+        pthread_mutex_unlock(&g_state_mu);
+        struct timespec req;
+        req.tv_sec = (time_t)(sleep_us / 1e6);
+        req.tv_nsec = (long)((sleep_us - (double)req.tv_sec * 1e6) * 1e3);
+        nanosleep(&req, NULL);
+        pthread_mutex_lock(&g_state_mu);
+        g_last_paced_wall_us = now_monotonic_us();
+    } else {
+        g_last_paced_wall_us = now_wall;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+}
 
 static void init_interposer(void) {
     g_hw = HW_H20;
@@ -102,6 +144,10 @@ static void init_interposer(void) {
     if (rmib && atoi(rmib) > 0) g_ring_bytes = (size_t)atoi(rmib) * 1024ULL * 1024ULL;
     const char *tr = getenv("METAOPS_CUDA_TRACE");
     if (tr && atoi(tr) != 0) g_trace = 1;
+    const char *paced = getenv("METAOPS_CUDA_PACED");
+    if (paced && atoi(paced) != 0) g_paced = 1;
+    g_last_paced_sim_us = 0.0;
+    g_last_paced_wall_us = 0.0;
 
     g_ring_buf = (unsigned char *)calloc(1, g_ring_bytes > 0 ? g_ring_bytes : 4096);
     memset(&g_stats, 0, sizeof(g_stats));
@@ -284,6 +330,8 @@ void metaops_cuda_reset_stats(void) {
     memset(&g_stats, 0, sizeof(g_stats));
     g_stats.virtual_live_bytes = live;
     g_stats.virtual_peak_bytes = live;
+    g_last_paced_sim_us = 0.0;
+    g_last_paced_wall_us = 0.0;
     pthread_mutex_unlock(&g_state_mu);
 }
 
@@ -450,7 +498,7 @@ cudaError_t cudaDeviceGetDefaultMemPool(void **memPool, int device) {
     return 0;
 }
 
-cudaError_t cudaDeviceSynchronize(void) { return 0; }
+cudaError_t cudaDeviceSynchronize(void) { ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
 cudaError_t cudaRuntimeGetVersion(int *v) { if (v) *v = 12090; return 0; }
 cudaError_t cudaGetLastError(void) { int e = t_last_error; t_last_error = 0; return e; }
@@ -595,7 +643,7 @@ cudaError_t cudaStreamCreate(cudaStream_t *pStream) { if (pStream) *pStream = (c
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *pStream, unsigned int flags) { (void)flags; return cudaStreamCreate(pStream); }
 cudaError_t cudaStreamCreateWithPriority(cudaStream_t *pStream, unsigned int flags, int priority) { (void)flags; (void)priority; return cudaStreamCreate(pStream); }
 cudaError_t cudaStreamDestroy(cudaStream_t stream) { if (stream && (uintptr_t)stream > 0x1000) free(stream); return 0; }
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) { (void)stream; return 0; }
+cudaError_t cudaStreamSynchronize(cudaStream_t stream) { (void)stream; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaStreamQuery(cudaStream_t stream) { (void)stream; return 0; }
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) { (void)stream; (void)event; (void)flags; return 0; }
 cudaError_t cudaStreamAddCallback(cudaStream_t stream, void (*cb)(cudaStream_t, cudaError_t, void *), void *userData, unsigned int flags) {
@@ -626,7 +674,7 @@ cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, uns
     (void)flags;
     return cudaEventRecord(event, stream);
 }
-cudaError_t cudaEventSynchronize(cudaEvent_t event) { (void)event; return 0; }
+cudaError_t cudaEventSynchronize(cudaEvent_t event) { (void)event; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaEventQuery(cudaEvent_t event) { (void)event; return 0; }
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) {
     if (!ms) return 1;
@@ -670,25 +718,94 @@ cudaError_t cudaGraphGetNodes(void *graph, void **nodes, size_t *numNodes) {
 cudaError_t cudaGraphNodeGetDependencies(void *node, void **pDeps, size_t *pNumDeps) { (void)node; (void)pDeps; if (pNumDeps) *pNumDeps = 0; return 0; }
 cudaError_t cudaGraphDebugDotPrint(void *graph, const char *path, unsigned int flags) { (void)graph; (void)path; (void)flags; return 0; }
 
+/* Kernel name registry (hostFun / CUfunction -> mangled CUDA kernel name) */
+typedef struct KernelRegNode {
+    const void *func;
+    char name[192];
+    struct KernelRegNode *next;
+} KernelRegNode;
+
+#define KERNEL_BUCKETS 1024
+static KernelRegNode *g_kernel_buckets[KERNEL_BUCKETS];
+
+static void register_kernel_name(const void *func, const char *name) {
+    if (!func || !name) return;
+    ensure_init();
+    pthread_mutex_lock(&g_state_mu);
+    size_t h = ptr_hash(func) & (KERNEL_BUCKETS - 1);
+    for (KernelRegNode *n = g_kernel_buckets[h]; n; n = n->next) {
+        if (n->func == func) {
+            snprintf(n->name, sizeof(n->name), "%s", name);
+            pthread_mutex_unlock(&g_state_mu);
+            return;
+        }
+    }
+    KernelRegNode *node = (KernelRegNode *)malloc(sizeof(KernelRegNode));
+    if (node) {
+        node->func = func;
+        snprintf(node->name, sizeof(node->name), "%s", name);
+        node->next = g_kernel_buckets[h];
+        g_kernel_buckets[h] = node;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+}
+
+static const char *lookup_kernel_name_locked(const void *func) {
+    if (!func) return "";
+    size_t h = ptr_hash(func) & (KERNEL_BUCKETS - 1);
+    for (KernelRegNode *n = g_kernel_buckets[h]; n; n = n->next) {
+        if (n->func == func) return n->name;
+    }
+    return "";
+}
+
+/* Thread-local <<<grid, block, sharedMem, stream>>> call-configuration stack */
+typedef struct CallConfigFrame {
+    dim3 grid;
+    dim3 block;
+    size_t shared;
+    cudaStream_t stream;
+} CallConfigFrame;
+
+#define CALL_CFG_MAX 32
+static __thread CallConfigFrame t_call_cfg[CALL_CFG_MAX];
+static __thread int t_call_cfg_top = 0;
+
 /* Kernel launches & fatbin registration */
 void **__cudaRegisterFatBinary(void *fatCubin) { (void)fatCubin; return (void **)calloc(1, sizeof(void *)); }
 void __cudaRegisterFatBinaryEnd(void **fatCubinHandle) { (void)fatCubinHandle; }
 void __cudaUnregisterFatBinary(void **fatCubinHandle) { free(fatCubinHandle); }
 void __cudaRegisterFunction(void **h, const char *hostFun, char *devFun, const char *devName, int tl, void *tid, void *bid, void *bdim, void *gdim, int *w) {
-    (void)h; (void)hostFun; (void)devFun; (void)devName; (void)tl; (void)tid; (void)bid; (void)bdim; (void)gdim; (void)w;
+    (void)h; (void)devFun; (void)tl; (void)tid; (void)bid; (void)bdim; (void)gdim; (void)w;
+    register_kernel_name((const void *)hostFun, devName ? devName : devFun);
 }
 void __cudaRegisterVar(void **h, char *hostVar, char *devAddr, const char *devName, int ext, size_t sz, int cst, int glb) {
     (void)h; (void)hostVar; (void)devAddr; (void)devName; (void)ext; (void)sz; (void)cst; (void)glb;
 }
 unsigned int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem, cudaStream_t stream) {
-    (void)gridDim; (void)blockDim; (void)sharedMem; (void)stream;
+    if (t_call_cfg_top < CALL_CFG_MAX) {
+        t_call_cfg[t_call_cfg_top].grid = gridDim;
+        t_call_cfg[t_call_cfg_top].block = blockDim;
+        t_call_cfg[t_call_cfg_top].shared = sharedMem;
+        t_call_cfg[t_call_cfg_top].stream = stream;
+        t_call_cfg_top++;
+    }
     return 0;
 }
 cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim, size_t *sharedMem, void *stream) {
-    if (gridDim) { gridDim->x = 1; gridDim->y = 1; gridDim->z = 1; }
-    if (blockDim) { blockDim->x = 1; blockDim->y = 1; blockDim->z = 1; }
-    if (sharedMem) *sharedMem = 0;
-    if (stream) *(void **)stream = NULL;
+    if (t_call_cfg_top > 0) {
+        t_call_cfg_top--;
+        CallConfigFrame f = t_call_cfg[t_call_cfg_top];
+        if (gridDim) *gridDim = f.grid;
+        if (blockDim) *blockDim = f.block;
+        if (sharedMem) *sharedMem = f.shared;
+        if (stream) *(void **)stream = f.stream;
+    } else {
+        if (gridDim) { gridDim->x = 1; gridDim->y = 1; gridDim->z = 1; }
+        if (blockDim) { blockDim->x = 1; blockDim->y = 1; blockDim->z = 1; }
+        if (sharedMem) *sharedMem = 0;
+        if (stream) *(void **)stream = NULL;
+    }
     return 0;
 }
 
@@ -701,18 +818,179 @@ static void record_kernel_launch(double est_us) {
     pthread_mutex_unlock(&g_state_mu);
 }
 
+static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_t sharedMem, void **args) {
+    (void)sharedMem;
+    double gx = (double)(g.x ? g.x : 1);
+    double gy = (double)(g.y ? g.y : 1);
+    double gz = (double)(g.z ? g.z : 1);
+    double bx = (double)(b.x ? b.x : 1);
+    double by = (double)(b.y ? b.y : 1);
+    double bz = (double)(b.z ? b.z : 1);
+    double blocks = gx * gy * gz;
+    double threads_per_cta = bx * by * bz;
+    double threads = blocks * threads_per_cta;
+    double bw_bytes_per_us = g_hw.hbm_bw_gbps * 1e3; /* GB/s * 1e3 = bytes/us */
+    double launch_us = 6.5;
+
+    if (kname && kname[0]) {
+        /* 1. FusedAddRMSNorm: void FusedAddRMSNormKernel(T* x, T* res, T* w, uint32_t d, ...) */
+        if (strstr(kname, "FusedAddRMSNorm") || strstr(kname, "fused_add_rmsnorm")) {
+            uint32_t d = 0;
+            if (args && args[3]) d = *(const uint32_t *)args[3];
+            if (d == 0 || d > 262144) d = (uint32_t)(threads_per_cta * 8.0);
+            double bytes = gx * (double)d * 4.0 * 2.0 + (double)d * 2.0;
+            return 6.8 + bytes / (bw_bytes_per_us * 0.72);
+        }
+        /* 2. RMSNorm: void RMSNormKernel(T* x, T* w, T* out, uint32_t d, ...) */
+        if (strstr(kname, "RMSNorm") || strstr(kname, "rmsnorm")) {
+            uint32_t d = 0;
+            if (args && args[3]) d = *(const uint32_t *)args[3];
+            if (d == 0 || d > 262144) d = (uint32_t)(threads_per_cta * 8.0);
+            double bytes = gx * (double)d * 2.0 * 2.0 + (double)d * 2.0;
+            return 6.5 + bytes / (bw_bytes_per_us * 0.50);
+        }
+        /* 3. SwiGLU / SiLU&Mul: void act_and_mul_kernel(T* out, T* in, int d) */
+        if (strstr(kname, "act_and_mul") || strstr(kname, "silu_and_mul")) {
+            int d = 0;
+            if (args && args[2]) d = *(const int *)args[2];
+            if (d <= 0 || d > 262144) d = 4096;
+            double bytes = gx * (double)d * 3.0 * 2.0;
+            return 7.0 + bytes / (bw_bytes_per_us * 0.65);
+        }
+        /* 4. FlashInfer BatchDecodeWithPagedKVCacheKernel (args[0] = BatchDecodeParams) */
+        if (strstr(kname, "DecodeWithPagedKVCache")) {
+            double kv_bytes = 0.0;
+            if (args && args[0]) {
+                const unsigned char *p = (const unsigned char *)args[0];
+                /* paged_kv_t starts at offset 16 inside BatchDecodeParams */
+                uint32_t page_size = *(const uint32_t *)(p + 16);
+                uint32_t num_kv_heads = *(const uint32_t *)(p + 28);
+                uint32_t head_dim = *(const uint32_t *)(p + 32);
+                uint32_t batch_size = *(const uint32_t *)(p + 36);
+                const int32_t *indptr = *(const int32_t *const *)(p + 80);
+                if (page_size >= 1 && page_size <= 1024 &&
+                    num_kv_heads >= 1 && num_kv_heads <= 256 &&
+                    head_dim >= 32 && head_dim <= 1024 &&
+                    batch_size >= 1 && batch_size <= 65536 && indptr != NULL) {
+                    pthread_mutex_lock(&g_state_mu);
+                    VAlloc *va = find_alloc_containing_locked(indptr);
+                    int readable = (va && !va->is_large);
+                    pthread_mutex_unlock(&g_state_mu);
+                    if (readable) {
+                        int32_t total_pages = indptr[batch_size];
+                        if (total_pages > 0 && total_pages < 10000000) {
+                            /* K + V read (2 tensors * 2B bf16) + Q/O */
+                            kv_bytes = (double)total_pages * (double)page_size * (double)num_kv_heads * (double)head_dim * 4.0
+                                     + (double)batch_size * (double)num_kv_heads * 4.0 * (double)head_dim * 4.0;
+                        }
+                    }
+                }
+            }
+            if (kv_bytes <= 0.0) {
+                kv_bytes = blocks * 16.0 * 128.0 * 4.0 * 64.0;
+            }
+            return 14.0 + kv_bytes / (bw_bytes_per_us * 0.40);
+        }
+        /* 5. FlashInfer Hopper PrefillWithKVCacheKernel (FA3) — uses TMA descriptors! */
+        if (strstr(kname, "PrefillWithKVCache") || strstr(kname, "BatchPrefill") || strstr(kname, "FlashAttn")) {
+            double total_q = 0.0, h_q = 32.0, d = 128.0, total_kv_tokens = 0.0, h_kv = 8.0;
+            if (t_tma_count >= 1) {
+                for (int i = 0; i < t_tma_count && i < TMA_RING_MAX; ++i) {
+                    TmaDescRecord *r = &t_tma_ring[i];
+                    if (r->rank == 3 && r->dims[0] >= 32 && r->dims[0] <= 512) {
+                        if (total_q == 0.0) {
+                            d = (double)r->dims[0];
+                            /* FlashInfer FA3 NHD encodes Q as (d, total_q, h_q) or (d, h_q, total_q) */
+                            if (r->dims[2] <= 128 && r->dims[1] >= r->dims[2]) {
+                                total_q = (double)r->dims[1];
+                                h_q = (double)r->dims[2];
+                            } else {
+                                h_q = (double)r->dims[1];
+                                total_q = (double)r->dims[2];
+                            }
+                        }
+                    } else if (r->rank == 4 && r->dims[0] >= 32 && r->dims[0] <= 512) {
+                        d = (double)r->dims[0];
+                        h_kv = (double)r->dims[1];
+                        total_kv_tokens = (double)r->dims[2] * (double)r->dims[3];
+                    }
+                }
+            }
+            t_tma_count = 0;
+            if (total_q > 0.0) {
+                double avg_seq = total_kv_tokens > 0.0 ? (total_kv_tokens / 2.0) : (total_q >= 1024.0 ? total_q / 2.0 : total_q);
+                if (avg_seq < 16.0) avg_seq = total_q;
+                /* Causal FlashAttention-3 FLOPs: 2 * total_q * avg_seq * h_q * d */
+                double flops = 2.0 * total_q * avg_seq * h_q * d;
+                double kv_toks = total_kv_tokens > 0.0 ? total_kv_tokens : total_q;
+                double hbm_bytes = (total_q * h_q * d * 2.0 + kv_toks * h_kv * d * 2.0) * 2.0;
+                double t_comp = flops / (g_hw.peak_bf16_tflops * 1e6 * 0.62);
+                double t_mem = hbm_bytes / (bw_bytes_per_us * 0.65);
+                return 12.0 + (t_comp > t_mem ? t_comp : t_mem);
+            }
+            return 12.0 + (blocks * 128.0 * 128.0 * 128.0 * 4.0) / (g_hw.peak_bf16_tflops * 1e6 * 0.60);
+        }
+        /* 6. CUTLASS Hopper FP8 / BF16 GEMM kernels using TMA descriptors */
+        if (strstr(kname, "cutlass") && (strstr(kname, "Gemm") || strstr(kname, "gemm")) && t_tma_count >= 2) {
+            uint64_t k_dim = t_tma_ring[0].dims[0];
+            uint64_t m_dim = t_tma_ring[0].dims[1];
+            uint64_t n_dim = t_tma_ring[1].dims[1];
+            int is_fp8 = (t_tma_ring[0].dtype == 0); /* CU_TENSOR_MAP_DATA_TYPE_UINT8 for FP8 */
+            t_tma_count = 0;
+            if (m_dim > 0 && n_dim > 0 && k_dim > 0) {
+                double flops = 2.0 * (double)m_dim * (double)n_dim * (double)k_dim;
+                double bytes = (double)(m_dim * k_dim + k_dim * n_dim) * (is_fp8 ? 1.0 : 2.0) + (double)(m_dim * n_dim) * 2.0;
+                double peak = is_fp8 ? g_hw.peak_fp8_tflops : g_hw.peak_bf16_tflops;
+                double t_comp = flops / (peak * 1e6 * 0.68);
+                double t_mem = bytes / (bw_bytes_per_us * 0.72);
+                return 9.0 + (t_comp > t_mem ? t_comp : t_mem);
+            }
+        }
+    }
+    return launch_us + (threads * 4.0) / (bw_bytes_per_us * 0.65);
+}
+
 cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream) {
-    (void)func; (void)args; (void)sharedMem; (void)stream;
-    double blocks = (double)(gridDim.x ? gridDim.x : 1) * (double)(gridDim.y ? gridDim.y : 1) * (double)(gridDim.z ? gridDim.z : 1);
-    double threads = blocks * (double)(blockDim.x ? blockDim.x : 1);
-    double est_us = 4.5 + (threads * 4.0) / (g_hw.hbm_bw_gbps * 1e3 * 0.65);
+    (void)stream;
+    ensure_init();
+    char kname_buf[192] = {0};
+    pthread_mutex_lock(&g_state_mu);
+    const char *kn = lookup_kernel_name_locked(func);
+    if (kn && kn[0]) snprintf(kname_buf, sizeof(kname_buf), "%s", kn);
+    pthread_mutex_unlock(&g_state_mu);
+    double est_us = estimate_kernel_launch_us(kname_buf, gridDim, blockDim, sharedMem, args);
+    if (g_trace) {
+        fprintf(stderr, "[metaops_cuda] cudaLaunchKernel name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
+                kname_buf[0] ? kname_buf : "<anon>",
+                gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, sharedMem, est_us);
+    }
     record_kernel_launch(est_us);
     return 0;
 }
 
 cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **args) {
-    (void)config; (void)func; (void)args;
-    record_kernel_launch(6.0);
+    ensure_init();
+    dim3 g = {1, 1, 1};
+    dim3 b = {1, 1, 1};
+    size_t smem = 0;
+    if (config) {
+        /* CUDA 12 cudaLaunchConfig_t: gridDim@0, blockDim@12, dynamicSmemBytes@24 */
+        memcpy(&g, (const unsigned char *)config + 0, sizeof(dim3));
+        memcpy(&b, (const unsigned char *)config + 12, sizeof(dim3));
+        memcpy(&smem, (const unsigned char *)config + 24, sizeof(size_t));
+    }
+    char kname_buf[192] = {0};
+    pthread_mutex_lock(&g_state_mu);
+    const char *kn = lookup_kernel_name_locked(func);
+    if (kn && kn[0]) snprintf(kname_buf, sizeof(kname_buf), "%s", kn);
+    pthread_mutex_unlock(&g_state_mu);
+    double est_us = estimate_kernel_launch_us(kname_buf, g, b, smem, args);
+    if (g_trace) {
+        fprintf(stderr, "[metaops_cuda] cudaLaunchKernelExC name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
+                kname_buf[0] ? kname_buf : "<anon>",
+                g.x, g.y, g.z, b.x, b.y, b.z, smem, est_us);
+    }
+    record_kernel_launch(est_us);
     return 0;
 }
 
@@ -824,10 +1102,26 @@ CUresult cuTensorMapEncodeTiled(
     const uint64_t *globalDim, const uint64_t *globalStrides, const uint32_t *boxDim,
     const uint32_t *elementStrides, int interleave, int swizzle, int l2Promotion, int oobFill
 ) {
-    (void)tensorDataType; (void)tensorRank; (void)globalAddress;
-    (void)globalDim; (void)globalStrides; (void)boxDim; (void)elementStrides;
+    (void)globalAddress; (void)globalStrides; (void)boxDim; (void)elementStrides;
     (void)interleave; (void)swizzle; (void)l2Promotion; (void)oobFill;
     if (tensorMap) memset(tensorMap, 0, 128);
+    if (globalDim && tensorRank >= 1 && tensorRank <= 5) {
+        int idx = t_tma_count < TMA_RING_MAX ? t_tma_count : (TMA_RING_MAX - 1);
+        t_tma_ring[idx].dtype = tensorDataType;
+        t_tma_ring[idx].rank = tensorRank;
+        for (uint32_t i = 0; i < 5; ++i) {
+            t_tma_ring[idx].dims[i] = (i < tensorRank) ? globalDim[i] : 1;
+        }
+        if (t_tma_count < TMA_RING_MAX) t_tma_count++;
+        if (g_trace) {
+            fprintf(stderr, "[metaops_cuda] cuTensorMapEncodeTiled dt=%d rank=%u dims=(%lu,%lu,%lu,%lu)\n",
+                    tensorDataType, tensorRank,
+                    (unsigned long)t_tma_ring[idx].dims[0],
+                    (unsigned long)t_tma_ring[idx].dims[1],
+                    (unsigned long)t_tma_ring[idx].dims[2],
+                    (unsigned long)t_tma_ring[idx].dims[3]);
+        }
+    }
     return 0;
 }
 CUresult cuTensorMapEncodeIm2col(

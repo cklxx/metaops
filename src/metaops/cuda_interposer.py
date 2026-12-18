@@ -265,6 +265,7 @@ def cuda_interposer_env(
     small_back_limit: int = 4 * 1024 * 1024,
     ring_mib: int = 16,
     trace: bool = False,
+    paced: bool = False,
     base_env: Mapping[str, str] | None = None,
     prepend_soname_shims: bool = False,
 ) -> dict[str, str]:
@@ -295,6 +296,8 @@ def cuda_interposer_env(
         env.pop("CUDA_VISIBLE_DEVICES", None)
     if trace:
         env["METAOPS_CUDA_TRACE"] = "1"
+    if paced:
+        env["METAOPS_CUDA_PACED"] = "1"
     return env
 
 
@@ -307,6 +310,7 @@ def run_with_cuda_interposer(
     small_back_limit: int = 4 * 1024 * 1024,
     ring_mib: int = 16,
     trace: bool = False,
+    paced: bool = False,
     prepend_soname_shims: bool = False,
     extra_env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
@@ -324,6 +328,7 @@ def run_with_cuda_interposer(
         small_back_limit=small_back_limit,
         ring_mib=ring_mib,
         trace=trace,
+        paced=paced,
         base_env=base,
         prepend_soname_shims=prepend_soname_shims,
     )
