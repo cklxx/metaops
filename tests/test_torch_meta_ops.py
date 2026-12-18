@@ -61,12 +61,17 @@ with meta_compute_context(record_stats=True, record_op_counts=True) as stats:
     assert torch.cuda.current_device() == 1
     assert torch.cuda.get_device_name() == "NVIDIA H20"
 
-    # Virtual Stream, Event, Generator
+    # Virtual Stream, Event, Generator (including PEP 604 Union and isinstance)
+    _gen_union = torch.Generator | None
+    assert _gen_union is not None
+    _dev_union = torch.cuda.device | None
+    assert _dev_union is not None
     stream = torch.cuda.Stream()
     ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     with stream:
         ev0.record(stream)
         gen = torch.Generator("cuda")
+        assert isinstance(gen, torch.Generator)
         gen.manual_seed(42)
         ev1.record(stream)
     assert ev0.elapsed_time(ev1) == 0.0

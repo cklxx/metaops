@@ -79,6 +79,19 @@ class _VirtualEvent:
         pass
 
 
+class _VirtualCudaDevice:
+    """No-op class replacement for ``torch.cuda.device`` context manager."""
+
+    def __init__(self, device: Any = None) -> None:
+        self.device = device
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: Any) -> None:
+        return None
+
+
 def install_virtual_cuda_hooks() -> None:
     """Idempotently patch ``torch.cuda`` and ``torch.autocast`` for CPU-only nodes."""
     global _CUDA_HOOKS_INSTALLED
@@ -103,7 +116,7 @@ def install_virtual_cuda_hooks() -> None:
     torch.cuda.current_stream = lambda *_a, **_kw: dummy_stream
     torch.cuda.default_stream = torch.cuda.current_stream
     torch.cuda.stream = lambda _s=None: contextlib.nullcontext()
-    torch.cuda.device = lambda _d=None: contextlib.nullcontext()  # type: ignore[misc]
+    torch.cuda.device = _VirtualCudaDevice  # type: ignore[misc]
 
     torch.cuda.max_memory_allocated = lambda *_a, **_kw: 0
     torch.cuda.max_memory_reserved = lambda *_a, **_kw: 0
@@ -143,14 +156,24 @@ def install_virtual_cuda_hooks() -> None:
 
     orig_generator = torch.Generator
 
-    def _meta_generator(device: Any = "cpu") -> Any:
-        if (isinstance(device, str) and device.startswith("cuda")) or (
-            isinstance(device, torch.device) and device.type == "cuda"
-        ):
-            device = "cpu"
-        return orig_generator(device)
+    class _MetaGeneratorType(type):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            return isinstance(instance, orig_generator)
 
-    torch.Generator = _meta_generator  # type: ignore[misc]
+        def __subclasscheck__(cls, subclass: type) -> bool:
+            return subclass is cls or issubclass(subclass, orig_generator)
+
+    class _MetaGenerator(metaclass=_MetaGeneratorType):
+        """Type-preserving proxy for ``torch.Generator`` supporting PEP 604 ``Generator | None``."""
+
+        def __new__(cls, device: Any = "cpu") -> Any:
+            if (isinstance(device, str) and device.startswith("cuda")) or (
+                isinstance(device, torch.device) and device.type == "cuda"
+            ):
+                device = "cpu"
+            return orig_generator(device)
+
+    torch.Generator = _MetaGenerator  # type: ignore[misc]
 
     orig_autocast = torch.autocast
 
