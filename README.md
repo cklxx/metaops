@@ -20,6 +20,8 @@
 
 ## 2. 核心设计（Architecture）
 
+> 完整形式化类型规约（遵循 [viba](https://github.com/lixinqi/viba) ADT 与 `viba_lint` 全规则并通过零告警校验）：见 [`spec/metaops.viba.md`](spec/metaops.viba.md)。
+
 `metaops` 采用三层解耦架构：
 
 ```text
