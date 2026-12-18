@@ -12,7 +12,7 @@ import torch._subclasses.fake_tensor as _ft_mod
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
 
-from .config import get_config, is_meta_paused, pause_meta_modes
+from ..config import get_config, is_meta_paused, pause_meta_modes
 
 _RING_TLS = threading.local()
 _DCP_HOOKS_INSTALLED = False
@@ -29,8 +29,7 @@ def get_staging_tensor(
     """Materialize a real CPU tensor for storage writes using a bounded reusable ring buffer.
 
     Slices a ``memoryview`` over a thread-local ``bytearray`` and wraps it via
-    ``torch.frombuffer``, guaranteeing ``tensor.untyped_storage().nbytes() == nbytes``
-    so ``torch.save`` never bloats small tensors to the full ring capacity.
+    ``torch.frombuffer``, guaranteeing ``tensor.untyped_storage().nbytes() == nbytes``.
     """
     numel = 1
     for dim in shape:
@@ -63,7 +62,6 @@ def get_staging_tensor(
         mv: memoryview = _RING_TLS.mv
         return torch.frombuffer(mv[:nbytes], dtype=dtype).view(shape)
 
-    # Single tensor larger than ring_bytes: transient allocation freed after write item finishes.
     if pattern in ("fast", "pos"):
         out = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
         out.fill_(0x5A)

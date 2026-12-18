@@ -1,4 +1,4 @@
-"""Dual-backend distributed hooks: real Gloo control plane + FakeProcessGroup tensor mesh."""
+"""Dual-backend distributed hooks: real Gloo control plane + FakeProcessGroup tensor mesh + collective cost."""
 
 from __future__ import annotations
 
@@ -13,7 +13,10 @@ from torch._subclasses.fake_tensor import FakeTensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh as _orig_init_device_mesh
 
-from .config import pause_meta_modes
+from ..config import get_config, pause_meta_modes
+from ..cost_model.aten_flops import dtype_name, tensor_nbytes
+from ..cost_model.roofline import OpCost
+from .modes import record_op_cost
 
 try:
     import torch.testing._internal.distributed.fake_pg  # noqa: F401 - registers "fake" backend
@@ -55,7 +58,6 @@ def _create_fake_nd_device_mesh(
             _FAKE_PG_CACHE[key] = pg
         return DeviceMesh.from_group(pg, "cpu", mesh_dim_names=mesh_dim_names)
 
-    # N-D mesh (e.g. (dp, tp) or (pp, dp, tp)): create per-dim FakeProcessGroup slices.
     world = 1
     for dim in mesh_shape:
         world *= dim
@@ -63,8 +65,7 @@ def _create_fake_nd_device_mesh(
     rank = dist.get_rank()
     dim_groups: list[Any] = []
 
-    for dim_idx, _dim_size in enumerate(mesh_shape):
-        # Move dim_idx to the last axis and enumerate each slice's rank list.
+    for dim_idx in range(len(mesh_shape)):
         perm = [i for i in range(len(mesh_shape)) if i != dim_idx] + [dim_idx]
         slices = mesh_tensor.permute(perm).reshape(-1, mesh_shape[dim_idx]).tolist()
         my_pg = None
@@ -84,6 +85,30 @@ def _create_fake_nd_device_mesh(
         "cpu",
         mesh=mesh_tensor,
         mesh_dim_names=mesh_dim_names,
+    )
+
+
+def record_collective_cost(
+    comm_kind: str,
+    tensor: torch.Tensor,
+    *,
+    world_size: int | None = None,
+    op_name: str | None = None,
+) -> float:
+    """Record simulated NVLink/IB collective communication cost on the active clock."""
+    ws = world_size if world_size is not None else get_config().world_size
+    if ws <= 1:
+        return 0.0
+    nbytes = float(tensor_nbytes(tensor))
+    return record_op_cost(
+        OpCost(
+            op_name=op_name or f"dist::{comm_kind}",
+            category="collective",
+            dtype=dtype_name(tensor),
+            comm_bytes=nbytes,
+            comm_kind=comm_kind,
+            world_size=int(ws),
+        )
     )
 
 

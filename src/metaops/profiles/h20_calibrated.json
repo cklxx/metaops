@@ -1,0 +1,1647 @@
+{
+  "hardware_name": "h20",
+  "device_name": "NVIDIA H20",
+  "torch_version": "2.11.0+cu129",
+  "fitted_launch_us": {
+    "gemm": 9.778,
+    "gemm_fp8": 11.368,
+    "norm": 4.749,
+    "elementwise": 4.592,
+    "attention_prefill": 17.091,
+    "attention_decode": 12.365
+  },
+  "fitted_eff_compute": {
+    "gemm": 0.8754,
+    "gemm_fp8": 0.8789,
+    "attention_prefill": 0.674
+  },
+  "fitted_eff_memory": {
+    "gemm": 0.7275,
+    "gemm_fp8": 0.2789,
+    "norm": 0.5958,
+    "elementwise": 0.6326,
+    "attention_decode": 0.3923
+  },
+  "samples": {
+    "gemm_bfloat16": [
+      {
+        "features": [
+          1.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 13.968,
+        "flops": 13107200.0,
+        "hbm_bytes": 13117440.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 20.656,
+        "flops": 33554432.0,
+        "hbm_bytes": 33570816.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 27.008,
+        "flops": 49807360.0,
+        "hbm_bytes": 49831936.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 28.752,
+        "flops": 49807360.0,
+        "hbm_bytes": 49831936.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 46.288,
+        "flops": 90177536.0,
+        "hbm_bytes": 90207744.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 48.864,
+        "flops": 117440512.0,
+        "hbm_bytes": 117477376.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 14.032,
+        "flops": 52428800.0,
+        "hbm_bytes": 13148160.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 20.72,
+        "flops": 134217728.0,
+        "hbm_bytes": 33619968.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 26.928,
+        "flops": 199229440.0,
+        "hbm_bytes": 49905664.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 29.52,
+        "flops": 199229440.0,
+        "hbm_bytes": 49905664.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 46.72,
+        "flops": 360710144.0,
+        "hbm_bytes": 90298368.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 49.072,
+        "flops": 469762048.0,
+        "hbm_bytes": 117587968.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 14.08,
+        "flops": 209715200.0,
+        "hbm_bytes": 13271040.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 20.832,
+        "flops": 536870912.0,
+        "hbm_bytes": 33816576.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 26.624,
+        "flops": 796917760.0,
+        "hbm_bytes": 50200576.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 30.016,
+        "flops": 796917760.0,
+        "hbm_bytes": 50200576.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 47.024,
+        "flops": 1442840576.0,
+        "hbm_bytes": 90660864.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 49.136,
+        "flops": 1879048192.0,
+        "hbm_bytes": 118030336.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 20.928,
+        "flops": 838860800.0,
+        "hbm_bytes": 13762560.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 28.4,
+        "flops": 2147483648.0,
+        "hbm_bytes": 34603008.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 33.44,
+        "flops": 3187671040.0,
+        "hbm_bytes": 51380224.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 40.96,
+        "flops": 3187671040.0,
+        "hbm_bytes": 51380224.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 61.216,
+        "flops": 5771362304.0,
+        "hbm_bytes": 92110848.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 66.032,
+        "flops": 7516192768.0,
+        "hbm_bytes": 119799808.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 37.856,
+        "flops": 3355443200.0,
+        "hbm_bytes": 15728640.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 83.216,
+        "flops": 8589934592.0,
+        "hbm_bytes": 37748736.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 102.032,
+        "flops": 12750684160.0,
+        "hbm_bytes": 56098816.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 119.376,
+        "flops": 12750684160.0,
+        "hbm_bytes": 56098816.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 177.344,
+        "flops": 23085449216.0,
+        "hbm_bytes": 97910784.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 232.624,
+        "flops": 30064771072.0,
+        "hbm_bytes": 126877696.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 113.376,
+        "flops": 13421772800.0,
+        "hbm_bytes": 23592960.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 286.112,
+        "flops": 34359738368.0,
+        "hbm_bytes": 50331648.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 380.624,
+        "flops": 51002736640.0,
+        "hbm_bytes": 74973184.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 403.76,
+        "flops": 51002736640.0,
+        "hbm_bytes": 74973184.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 673.312,
+        "flops": 92341796864.0,
+        "hbm_bytes": 121110528.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 890.16,
+        "flops": 120259084288.0,
+        "hbm_bytes": 155189248.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 424.896,
+        "flops": 53687091200.0,
+        "hbm_bytes": 55050240.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 1036.704,
+        "flops": 137438953472.0,
+        "hbm_bytes": 100663296.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 1473.024,
+        "flops": 204010946560.0,
+        "hbm_bytes": 150470656.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          2560.0,
+          9728.0
+        ],
+        "us": 1580.32,
+        "flops": 204010946560.0,
+        "hbm_bytes": 150470656.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          11008.0,
+          4096.0
+        ],
+        "us": 5108.7682,
+        "flops": 369367187456.0,
+        "hbm_bytes": 213909504.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 5859.2479,
+        "flops": 481036337152.0,
+        "hbm_bytes": 268435456.0,
+        "category": "gemm",
+        "dtype": "bfloat16"
+      }
+    ],
+    "gemm_fp8": [
+      {
+        "features": [
+          1.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 16.24,
+        "flops": 13107200.0,
+        "hbm_bytes": 6561280.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 30.464,
+        "flops": 33554432.0,
+        "hbm_bytes": 16789504.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 33.712,
+        "flops": 49807360.0,
+        "hbm_bytes": 24925696.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 58.48,
+        "flops": 117440512.0,
+        "hbm_bytes": 58753024.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          16.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 16.704,
+        "flops": 209715200.0,
+        "hbm_bytes": 6676480.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          16.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 31.104,
+        "flops": 536870912.0,
+        "hbm_bytes": 16973824.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          16.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 36.064,
+        "flops": 796917760.0,
+        "hbm_bytes": 25255936.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          16.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 68.304,
+        "flops": 1879048192.0,
+        "hbm_bytes": 59244544.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          64.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 16.784,
+        "flops": 838860800.0,
+        "hbm_bytes": 7045120.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          64.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 31.216,
+        "flops": 2147483648.0,
+        "hbm_bytes": 17563648.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          64.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 36.128,
+        "flops": 3187671040.0,
+        "hbm_bytes": 26312704.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          64.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 68.464,
+        "flops": 7516192768.0,
+        "hbm_bytes": 60817408.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          256.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 27.68,
+        "flops": 3355443200.0,
+        "hbm_bytes": 8519680.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          256.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 47.488,
+        "flops": 8589934592.0,
+        "hbm_bytes": 19922944.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          256.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 56.864,
+        "flops": 12750684160.0,
+        "hbm_bytes": 30539776.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          256.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 122.144,
+        "flops": 30064771072.0,
+        "hbm_bytes": 67108864.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1024.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 79.328,
+        "flops": 13421772800.0,
+        "hbm_bytes": 14417920.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1024.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 157.408,
+        "flops": 34359738368.0,
+        "hbm_bytes": 29360128.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1024.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 194.832,
+        "flops": 51002736640.0,
+        "hbm_bytes": 47448064.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          1024.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 452.24,
+        "flops": 120259084288.0,
+        "hbm_bytes": 92274688.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          4096.0,
+          2560.0,
+          2560.0
+        ],
+        "us": 217.728,
+        "flops": 53687091200.0,
+        "hbm_bytes": 38010880.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          4096.0,
+          4096.0,
+          4096.0
+        ],
+        "us": 525.344,
+        "flops": 137438953472.0,
+        "hbm_bytes": 67108864.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          4096.0,
+          9728.0,
+          2560.0
+        ],
+        "us": 745.392,
+        "flops": 204010946560.0,
+        "hbm_bytes": 115081216.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      },
+      {
+        "features": [
+          4096.0,
+          14336.0,
+          4096.0
+        ],
+        "us": 1703.264,
+        "flops": 481036337152.0,
+        "hbm_bytes": 192937984.0,
+        "category": "gemm_fp8",
+        "dtype": "float8_e4m3fn"
+      }
+    ],
+    "rmsnorm_bfloat16": [
+      {
+        "features": [
+          1.0,
+          2560.0
+        ],
+        "us": 6.784,
+        "flops": 10240.0,
+        "hbm_bytes": 15360.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          4096.0
+        ],
+        "us": 6.848,
+        "flops": 16384.0,
+        "hbm_bytes": 24576.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          5120.0
+        ],
+        "us": 7.008,
+        "flops": 20480.0,
+        "hbm_bytes": 30720.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          2560.0
+        ],
+        "us": 6.784,
+        "flops": 163840.0,
+        "hbm_bytes": 168960.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          4096.0
+        ],
+        "us": 7.008,
+        "flops": 262144.0,
+        "hbm_bytes": 270336.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          5120.0
+        ],
+        "us": 7.04,
+        "flops": 327680.0,
+        "hbm_bytes": 337920.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          2560.0
+        ],
+        "us": 7.008,
+        "flops": 655360.0,
+        "hbm_bytes": 660480.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          4096.0
+        ],
+        "us": 7.216,
+        "flops": 1048576.0,
+        "hbm_bytes": 1056768.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          5120.0
+        ],
+        "us": 7.232,
+        "flops": 1310720.0,
+        "hbm_bytes": 1320960.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          2560.0
+        ],
+        "us": 7.84,
+        "flops": 2621440.0,
+        "hbm_bytes": 2626560.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          4096.0
+        ],
+        "us": 8.64,
+        "flops": 4194304.0,
+        "hbm_bytes": 4202496.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          5120.0
+        ],
+        "us": 9.696,
+        "flops": 5242880.0,
+        "hbm_bytes": 5253120.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          2560.0
+        ],
+        "us": 11.984,
+        "flops": 10485760.0,
+        "hbm_bytes": 10490880.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          4096.0
+        ],
+        "us": 15.312,
+        "flops": 16777216.0,
+        "hbm_bytes": 16785408.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          5120.0
+        ],
+        "us": 18.576,
+        "flops": 20971520.0,
+        "hbm_bytes": 20981760.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          2560.0
+        ],
+        "us": 27.44,
+        "flops": 41943040.0,
+        "hbm_bytes": 41948160.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          4096.0
+        ],
+        "us": 40.656,
+        "flops": 67108864.0,
+        "hbm_bytes": 67117056.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          5120.0
+        ],
+        "us": 52.064,
+        "flops": 83886080.0,
+        "hbm_bytes": 83896320.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      }
+    ],
+    "fused_add_rmsnorm_bfloat16": [
+      {
+        "features": [
+          1.0,
+          2560.0
+        ],
+        "us": 7.088,
+        "flops": 12800.0,
+        "hbm_bytes": 25600.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          4096.0
+        ],
+        "us": 7.232,
+        "flops": 20480.0,
+        "hbm_bytes": 40960.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          5120.0
+        ],
+        "us": 7.328,
+        "flops": 25600.0,
+        "hbm_bytes": 51200.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          2560.0
+        ],
+        "us": 7.136,
+        "flops": 204800.0,
+        "hbm_bytes": 332800.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          4096.0
+        ],
+        "us": 7.232,
+        "flops": 327680.0,
+        "hbm_bytes": 532480.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          5120.0
+        ],
+        "us": 7.44,
+        "flops": 409600.0,
+        "hbm_bytes": 665600.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          2560.0
+        ],
+        "us": 7.296,
+        "flops": 819200.0,
+        "hbm_bytes": 1315840.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          4096.0
+        ],
+        "us": 7.616,
+        "flops": 1310720.0,
+        "hbm_bytes": 2105344.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          5120.0
+        ],
+        "us": 7.712,
+        "flops": 1638400.0,
+        "hbm_bytes": 2631680.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          2560.0
+        ],
+        "us": 8.64,
+        "flops": 3276800.0,
+        "hbm_bytes": 5248000.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          4096.0
+        ],
+        "us": 9.744,
+        "flops": 5242880.0,
+        "hbm_bytes": 8396800.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          5120.0
+        ],
+        "us": 11.264,
+        "flops": 6553600.0,
+        "hbm_bytes": 10496000.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          2560.0
+        ],
+        "us": 13.936,
+        "flops": 13107200.0,
+        "hbm_bytes": 20976640.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          4096.0
+        ],
+        "us": 18.656,
+        "flops": 20971520.0,
+        "hbm_bytes": 33562624.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          5120.0
+        ],
+        "us": 22.352,
+        "flops": 26214400.0,
+        "hbm_bytes": 41953280.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          2560.0
+        ],
+        "us": 34.416,
+        "flops": 52428800.0,
+        "hbm_bytes": 83891200.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          4096.0
+        ],
+        "us": 50.8,
+        "flops": 83886080.0,
+        "hbm_bytes": 134225920.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          5120.0
+        ],
+        "us": 64.56,
+        "flops": 104857600.0,
+        "hbm_bytes": 167782400.0,
+        "category": "norm",
+        "dtype": "bfloat16"
+      }
+    ],
+    "silu_and_mul_bfloat16": [
+      {
+        "features": [
+          1.0,
+          6912.0
+        ],
+        "us": 6.56,
+        "flops": 34560.0,
+        "hbm_bytes": 41472.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          9728.0
+        ],
+        "us": 7.296,
+        "flops": 48640.0,
+        "hbm_bytes": 58368.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          11008.0
+        ],
+        "us": 7.52,
+        "flops": 55040.0,
+        "hbm_bytes": 66048.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          14336.0
+        ],
+        "us": 8.272,
+        "flops": 71680.0,
+        "hbm_bytes": 86016.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          6912.0
+        ],
+        "us": 6.576,
+        "flops": 552960.0,
+        "hbm_bytes": 663552.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          9728.0
+        ],
+        "us": 7.648,
+        "flops": 778240.0,
+        "hbm_bytes": 933888.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          11008.0
+        ],
+        "us": 7.792,
+        "flops": 880640.0,
+        "hbm_bytes": 1056768.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          14336.0
+        ],
+        "us": 8.48,
+        "flops": 1146880.0,
+        "hbm_bytes": 1376256.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          6912.0
+        ],
+        "us": 7.232,
+        "flops": 2211840.0,
+        "hbm_bytes": 2654208.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          9728.0
+        ],
+        "us": 8.208,
+        "flops": 3112960.0,
+        "hbm_bytes": 3735552.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          11008.0
+        ],
+        "us": 8.448,
+        "flops": 3522560.0,
+        "hbm_bytes": 4227072.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          14336.0
+        ],
+        "us": 9.2,
+        "flops": 4587520.0,
+        "hbm_bytes": 5505024.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          6912.0
+        ],
+        "us": 10.08,
+        "flops": 8847360.0,
+        "hbm_bytes": 10616832.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          9728.0
+        ],
+        "us": 12.704,
+        "flops": 12451840.0,
+        "hbm_bytes": 14942208.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          11008.0
+        ],
+        "us": 13.504,
+        "flops": 14090240.0,
+        "hbm_bytes": 16908288.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          256.0,
+          14336.0
+        ],
+        "us": 16.096,
+        "flops": 18350080.0,
+        "hbm_bytes": 22020096.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          6912.0
+        ],
+        "us": 21.376,
+        "flops": 35389440.0,
+        "hbm_bytes": 42467328.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          9728.0
+        ],
+        "us": 30.784,
+        "flops": 49807360.0,
+        "hbm_bytes": 59768832.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          11008.0
+        ],
+        "us": 33.552,
+        "flops": 56360960.0,
+        "hbm_bytes": 67633152.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1024.0,
+          14336.0
+        ],
+        "us": 41.136,
+        "flops": 73400320.0,
+        "hbm_bytes": 88080384.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          6912.0
+        ],
+        "us": 61.312,
+        "flops": 141557760.0,
+        "hbm_bytes": 169869312.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          9728.0
+        ],
+        "us": 95.536,
+        "flops": 199229440.0,
+        "hbm_bytes": 239075328.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          11008.0
+        ],
+        "us": 105.12,
+        "flops": 225443840.0,
+        "hbm_bytes": 270532608.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4096.0,
+          14336.0
+        ],
+        "us": 132.352,
+        "flops": 293601280.0,
+        "hbm_bytes": 352321536.0,
+        "category": "elementwise",
+        "dtype": "bfloat16"
+      }
+    ],
+    "attn_prefill_bfloat16": [
+      {
+        "features": [
+          1.0,
+          256.0,
+          256.0,
+          32.0,
+          128.0
+        ],
+        "us": 24.416,
+        "flops": 536870912.0,
+        "hbm_bytes": 5242880.0,
+        "category": "attention_prefill",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          1024.0,
+          1024.0,
+          32.0,
+          128.0
+        ],
+        "us": 119.072,
+        "flops": 8589934592.0,
+        "hbm_bytes": 20971520.0,
+        "category": "attention_prefill",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          2.0,
+          1024.0,
+          1024.0,
+          32.0,
+          128.0
+        ],
+        "us": 200.816,
+        "flops": 17179869184.0,
+        "hbm_bytes": 41943040.0,
+        "category": "attention_prefill",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          1024.0,
+          1024.0,
+          32.0,
+          128.0
+        ],
+        "us": 361.552,
+        "flops": 34359738368.0,
+        "hbm_bytes": 83886080.0,
+        "category": "attention_prefill",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          4096.0,
+          4096.0,
+          32.0,
+          128.0
+        ],
+        "us": 1138.736,
+        "flops": 137438953472.0,
+        "hbm_bytes": 83886080.0,
+        "category": "attention_prefill",
+        "dtype": "bfloat16"
+      }
+    ],
+    "attn_decode_bfloat16": [
+      {
+        "features": [
+          1.0,
+          512.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 17.664,
+        "flops": 8388608.0,
+        "hbm_bytes": 2113536.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          1.0,
+          2048.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 20.0,
+        "flops": 33554432.0,
+        "hbm_bytes": 8404992.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          4.0,
+          1024.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 25.28,
+        "flops": 67108864.0,
+        "hbm_bytes": 16842752.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          16.0,
+          1024.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 56.64,
+        "flops": 268435456.0,
+        "hbm_bytes": 67371008.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          32.0,
+          2048.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 183.76,
+        "flops": 1073741824.0,
+        "hbm_bytes": 268959744.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      },
+      {
+        "features": [
+          64.0,
+          1024.0,
+          32.0,
+          8.0,
+          128.0
+        ],
+        "us": 175.84,
+        "flops": 1073741824.0,
+        "hbm_bytes": 269484032.0,
+        "category": "attention_decode",
+        "dtype": "bfloat16"
+      }
+    ]
+  }
+}

@@ -1,21 +1,26 @@
-"""High-level runtime orchestrator for torch-meta-ops."""
+"""Unified high-level runtime orchestrator for MetaOps."""
 
 from __future__ import annotations
 
 import functools
 import os
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 import torch._subclasses.fake_tensor as _ft_mod
 
-from .config import MetaOpsConfig, get_config, pause_meta_modes, update_config
-from .cuda_virtual import install_virtual_cuda_hooks
-from .distributed import install_distributed_hooks
-from .modes import MetaOpStats, meta_compute_context
-from .nn_hooks import install_nn_hooks
-from .registry import install_builtin_custom_op_shims
-from .storage import install_dcp_staging_hooks, install_safetensors_header_proxy
+from .config import ClockMode, MetaOpsConfig, get_config, pause_meta_modes, update_config
+from .cost_model.clock import SimulationClock
+from .cost_model.hardware import HardwareProfile
+from .interceptors.cuda_virtual import install_virtual_cuda_hooks
+from .interceptors.distributed import install_distributed_hooks
+from .interceptors.modes import MetaOpStats, build_simulation_clock, meta_compute_context
+from .interceptors.nn_hooks import install_nn_hooks
+from .interceptors.storage import install_dcp_staging_hooks, install_safetensors_header_proxy
+from .interceptors.triton_hook import install_triton_interceptor
+from .kernels import ALL_KERNEL_LIBRARIES, patch_libraries
+from .kernels.triton_ops import register_builtin_triton_meta_kernels
 
 _BASE_INSTALLED = False
 
@@ -24,27 +29,38 @@ def install_meta_compute_hooks(
     world_size: int = 1,
     local_rank: int = 0,
     *,
+    gpu_profile: str = "h20",
+    calibration_path: str | Path | None = None,
+    clock_mode: ClockMode | str = ClockMode.VIRTUAL,
     ring_mib: int = 16,
     save_pattern: str = "zero",
-    device_name: str = "NVIDIA H20",
-    device_capability: tuple[int, int] = (9, 0),
-    total_memory_mib: int = 97871,
+    device_name: str | None = None,
+    device_capability: tuple[int, int] | None = None,
+    total_memory_mib: int | None = None,
+    enable_triton_hook: bool = False,
+    enable_kernel_patches: tuple[str, ...] | list[str] = (),
     enable_custom_op_shims: bool = False,
     config: MetaOpsConfig | None = None,
 ) -> MetaOpsConfig:
-    """Idempotently install all enabled Meta-operator runtime hooks for pure-CPU execution."""
+    """Idempotently install MetaOps runtime hooks, virtual CUDA, distributed, storage, and kernel patches."""
     global _BASE_INSTALLED
 
     if config is not None:
         cfg = update_config(
             world_size=config.world_size,
             local_rank=config.local_rank,
-            ring_mib=config.ring_mib,
-            save_pattern=config.save_pattern,
+            gpu_profile=config.gpu_profile,
+            calibration_path=config.calibration_path,
+            clock_mode=config.clock_mode,
+            paced_batch_threshold_us=config.paced_batch_threshold_us,
+            record_events=config.record_events,
+            max_events=config.max_events,
             device_name=config.device_name,
             device_capability=config.device_capability,
             total_memory_mib=config.total_memory_mib,
             multi_processor_count=config.multi_processor_count,
+            ring_mib=config.ring_mib,
+            save_pattern=config.save_pattern,
             scalar_bool=config.scalar_bool,
             scalar_int=config.scalar_int,
             scalar_float=config.scalar_float,
@@ -54,18 +70,27 @@ def install_meta_compute_hooks(
             enable_dcp_staging=config.enable_dcp_staging,
             enable_safetensors_proxy=config.enable_safetensors_proxy,
             enable_nn_hooks=config.enable_nn_hooks,
-            enable_custom_op_shims=config.enable_custom_op_shims,
+            enable_triton_hook=config.enable_triton_hook,
+            enable_kernel_patches=config.enable_kernel_patches,
+            enable_aten_cost_tracking=config.enable_aten_cost_tracking,
         )
     else:
+        patches = tuple(enable_kernel_patches)
+        if enable_custom_op_shims and not patches:
+            patches = ALL_KERNEL_LIBRARIES
         cfg = update_config(
             world_size=world_size,
             local_rank=local_rank,
+            gpu_profile=gpu_profile,
+            calibration_path=calibration_path,
+            clock_mode=clock_mode,
             ring_mib=ring_mib,
             save_pattern=save_pattern,
             device_name=device_name,
             device_capability=device_capability,
             total_memory_mib=total_memory_mib,
-            enable_custom_op_shims=enable_custom_op_shims,
+            enable_triton_hook=enable_triton_hook or ("triton" in patches),
+            enable_kernel_patches=patches,
         )
 
     if not _BASE_INSTALLED:
@@ -84,45 +109,74 @@ def install_meta_compute_hooks(
         install_dcp_staging_hooks()
     if cfg.enable_safetensors_proxy:
         install_safetensors_header_proxy()
-    if cfg.enable_custom_op_shims:
-        install_builtin_custom_op_shims()
+    if cfg.enable_triton_hook:
+        install_triton_interceptor()
+        register_builtin_triton_meta_kernels()
+    if cfg.enable_kernel_patches:
+        patch_libraries(cfg.enable_kernel_patches)
 
     return cfg
 
 
-class MetaOperatorRuntime:
-    """Object-oriented lifecycle wrapper around ``torch-meta-ops`` hooks and dispatch modes."""
+class MetaOpsRuntime:
+    """Object-oriented lifecycle and simulation manager for MetaOps."""
 
     def __init__(self, config: MetaOpsConfig | None = None, **kwargs: Any) -> None:
         self.config = config if config is not None else MetaOpsConfig(**kwargs)
         self._installed = False
+        self.clock: SimulationClock | None = None
 
     def install(self) -> MetaOpsConfig:
-        """Install runtime hooks using this runtime's configuration."""
         cfg = install_meta_compute_hooks(config=self.config)
         self._installed = True
         return cfg
+
+    def patch_libraries(
+        self,
+        libraries: tuple[str, ...] | list[str] = ALL_KERNEL_LIBRARIES,
+        *,
+        always_meta: bool = False,
+    ) -> dict[str, list[str]]:
+        return patch_libraries(libraries, always_meta=always_meta)
+
+    def create_clock(
+        self,
+        *,
+        gpu_profile: str | HardwareProfile | None = None,
+        clock_mode: ClockMode | str | None = None,
+        record_events: bool | None = None,
+    ) -> SimulationClock:
+        self.clock = build_simulation_clock(
+            gpu_profile=gpu_profile or self.config.gpu_profile,
+            calibration=str(self.config.calibration_path) if self.config.calibration_path else None,
+            clock_mode=clock_mode or self.config.clock_mode,
+            record_events=self.config.record_events if record_events is None else record_events,
+            paced_batch_threshold_us=self.config.paced_batch_threshold_us,
+        )
+        return self.clock
 
     def context(
         self,
         *,
         record_stats: bool = False,
         record_op_counts: bool = False,
+        record_events: bool | None = None,
+        clock: SimulationClock | None = None,
     ) -> Any:
-        """Return a ``meta_compute_context`` context manager (auto-installing hooks if needed)."""
         if not self._installed:
             self.install()
+        clk = clock if clock is not None else self.create_clock(record_events=record_events)
         return meta_compute_context(
             scalar_bool=self.config.scalar_bool,
             scalar_int=self.config.scalar_int,
             scalar_float=self.config.scalar_float,
             record_stats=record_stats,
             record_op_counts=record_op_counts,
+            clock=clk,
+            track_aten_costs=self.config.enable_aten_cost_tracking,
         )
 
     def wrap_callable(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Return a wrapper executing ``fn`` inside ``self.context()``."""
-
         @functools.wraps(fn)
         def _wrapped(*a: Any, **kw: Any) -> Any:
             with self.context():
@@ -138,8 +192,8 @@ class MetaOperatorRuntime:
         rank_attr: str = "rank",
         world_size_attr: str = "world_size",
     ) -> list[str]:
-        """Wrap lifecycle methods on an actor/trainer class so they run under Meta-operator mode."""
-        marker = "_torch_meta_ops_wrapped"
+        """Wrap lifecycle methods on an actor/trainer/worker class to run under MetaOps."""
+        marker = "_metaops_wrapped"
         if getattr(target_cls, marker, False):
             return []
         setattr(target_cls, marker, True)
@@ -167,9 +221,13 @@ class MetaOperatorRuntime:
         return wrapped_names
 
 
+# Backward-compatible alias
+MetaOperatorRuntime = MetaOpsRuntime
+
 __all__ = [
     "MetaOpStats",
     "MetaOperatorRuntime",
+    "MetaOpsRuntime",
     "install_meta_compute_hooks",
     "meta_compute_context",
     "pause_meta_modes",

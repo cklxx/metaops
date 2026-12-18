@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "torch-meta-ops"
-version = "0.1.0"
-description = "Pure-CPU Meta-operator compute library for running unmodified PyTorch, FSDP2, Megatron, and RL frameworks with zero GPU memory"
+name = "metaops"
+version = "0.2.0"
+description = "Meta-operator library and GPU compute simulator for non-native LLM/RL kernels and GPUDirect KV storage (sgl_kernel, vLLM _C, FlashInfer, Triton, DeepGEMM/EP, MFlashKV/GDS/KvikIO/NIXL)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "cklxx", email = "q1293822641@gmail.com" }]
@@ -24,8 +24,14 @@ dev = [
     "safetensors>=0.4",
 ]
 
+[project.scripts]
+metaops = "metaops.calibrate_cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+metaops = ["profiles/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

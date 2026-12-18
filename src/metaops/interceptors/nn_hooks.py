@@ -33,7 +33,6 @@ def install_nn_hooks() -> None:
         return
     _NN_HOOKS_INSTALLED = True
 
-    # 1. Preserve shared Parameter identity (e.g. tie_word_embeddings) across Module._apply.
     orig_module_apply = torch.nn.Module._apply
     apply_state = threading.local()
 
@@ -64,7 +63,6 @@ def install_nn_hooks() -> None:
 
     torch.nn.Module._apply = _tie_preserving_apply  # type: ignore[method-assign]
 
-    # 2. Safe swap_tensors when FakeTensor parameters are swapped by FSDP2 / HF wrappers.
     orig_swap = torch.utils.swap_tensors
 
     def _safe_swap(t1: Any, t2: Any) -> Any:
@@ -82,7 +80,6 @@ def install_nn_hooks() -> None:
 
     torch.utils.swap_tensors = _safe_swap
 
-    # 3. Guard CUDA-only fused=True on Adam / AdamW so unmodified GPU training scripts run on CPU.
     for opt_cls in (torch.optim.Adam, torch.optim.AdamW):
         orig_init = opt_cls.__init__
 
