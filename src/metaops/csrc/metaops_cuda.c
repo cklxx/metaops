@@ -359,6 +359,15 @@ typedef struct dim3 {
     unsigned int x, y, z;
 } dim3;
 
+#ifdef METAOPS_CUDA13
+#define METAOPS_VERSION_NUM 13000
+extern void fill_props13(void*, int, const char*, size_t, int, int, int, int);
+static void fill_cuda_device_prop(void *prop, int device) {
+    fill_props13(prop, device, g_hw.device_name, g_hw.total_mem_bytes,
+                 g_hw.major, g_hw.minor, g_hw.num_sms, g_hw.l2_cache_bytes);
+}
+#else
+#define METAOPS_VERSION_NUM 12090
 static void fill_cuda_device_prop(void *prop_raw, int device) {
     /* Exact CUDA 12.x struct cudaDeviceProp layout (1032 bytes, verified on CUDA 12.9) */
     unsigned char *b = (unsigned char *)prop_raw;
@@ -396,6 +405,8 @@ static void fill_cuda_device_prop(void *prop_raw, int device) {
     *(size_t *)(b + 720) = 1024;         /* reservedSharedMemPerBlock */
     *(int *)(b + 744) = 1;               /* memoryPoolsSupported */
 }
+
+#endif
 
 static int query_device_attr(int attr, int device) {
     (void)device;
@@ -499,8 +510,8 @@ cudaError_t cudaDeviceGetDefaultMemPool(void **memPool, int device) {
 }
 
 cudaError_t cudaDeviceSynchronize(void) { ensure_init(); maybe_pace_to_sim_clock(); return 0; }
-cudaError_t cudaDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
-cudaError_t cudaRuntimeGetVersion(int *v) { if (v) *v = 12090; return 0; }
+cudaError_t cudaDriverGetVersion(int *v) { if (v) *v = METAOPS_VERSION_NUM; return 0; }
+cudaError_t cudaRuntimeGetVersion(int *v) { if (v) *v = METAOPS_VERSION_NUM; return 0; }
 cudaError_t cudaGetLastError(void) { int e = t_last_error; t_last_error = 0; return e; }
 cudaError_t cudaPeekAtLastError(void) { return t_last_error; }
 const char *cudaGetErrorName(cudaError_t e) { return e == 0 ? "cudaSuccess" : "cudaErrorUnknown"; }
@@ -1021,7 +1032,7 @@ typedef void *CUcontext;
 typedef uint64_t CUdeviceptr;
 
 CUresult cuInit(unsigned int Flags) { (void)Flags; ensure_init(); return 0; }
-CUresult cuDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
+CUresult cuDriverGetVersion(int *v) { if (v) *v = METAOPS_VERSION_NUM; return 0; }
 CUresult cuDeviceGetCount(int *c) { ensure_init(); if (c) *c = g_num_gpus; return 0; }
 CUresult cuDeviceGet(CUdevice *dev, int ordinal) { if (dev) *dev = ordinal; return 0; }
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) { (void)dev; ensure_init(); if (name && len > 0) snprintf(name, (size_t)len, "%s", g_hw.device_name); return 0; }
@@ -1742,3 +1753,28 @@ void *metaops_dlopen_234(const char *filename, int flags) {
 
 __asm__(".symver metaops_dlopen_225, dlopen@GLIBC_2.2.5");
 __asm__(".symver metaops_dlopen_234, dlopen@@GLIBC_2.34");
+
+#ifdef METAOPS_CUDA13
+// Included after upstream definitions. Keep original kernel identifiers to retain name lookup.
+cudaError_t cudaStreamGetCaptureInfo(cudaStream_t s, int *status, unsigned long long *id,
+                                    void **graph, const void **deps, const void **edge, size_t *n) {
+    if (edge) *edge=NULL;
+    return cudaStreamGetCaptureInfo_v2(s,status,id,graph,deps,n);
+}
+cudaError_t __cudaGetKernel(void **handle,const void *func) {
+    if (!handle || !func) return 1;
+    *handle=(void *)func;
+    return 0;
+}
+cudaError_t __cudaLaunchKernel(const void *func, dim3 g, dim3 b, void **args,
+                               size_t shared, cudaStream_t stream) {
+    return cudaLaunchKernel(func,g,b,args,shared,stream);
+}
+// NVRTC 13 probes for optional driver export tables. Never claim to provide one.
+CUresult cuGetExportTable(const void **table, const void *uuid) {
+    (void)uuid;
+    if (!table) return 1;
+    *table=NULL;
+    return 801; // CUDA_ERROR_NOT_SUPPORTED
+}
+#endif
