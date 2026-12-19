@@ -98,6 +98,46 @@ from metaops import get_cuda_interposer_stats
 print(get_cuda_interposer_stats().to_dict())
 ```
 
+#### CUDA 13 构建（显式启用）
+
+默认 CLI 构建针对 CUDA 12。CUDA 13 的 Runtime/cuBLAS 使用 `.so.13` 符号版本，
+`cudaDeviceProp` 布局也发生了变化，不能仅替换版本脚本中的 `.12`。
+在 Linux 上使用 CUDA 13 头文件单独构建：
+
+```bash
+# 在当前 Python 环境的 nvidia/cu13/include 中查找头文件；也可用第二个参数指定目录。
+bash src/metaops/csrc/build_cuda13.sh "$PWD/build/cuda13" /path/to/cuda-13/include
+
+# 仅在目标 Mock 进程中加载；保留已有的 profiler 等预加载库。
+METAOPS_CUDA_PROFILE=h200 METAOPS_CUDA_NUM_GPUS=1 METAOPS_CUDA_PACED=0 \
+  LD_PRELOAD="$PWD/build/cuda13/libmetaops_cuda.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+  python your_cuda_workload.py
+```
+
+安装 wheel 后，可用 `metaops.cuda_interposer.find_csrc_dir()` 定位构建脚本。
+请为 CUDA 12 和 CUDA 13 使用不同输出目录；CUDA 13 构建不会更新默认 CLI 缓存，
+也不会创建真实 CUDA 库的 SONAME 链接。
+
+此路径已用 PyTorch 2.14.0+cu130 在无卡 Linux 环境验证设备初始化、控制张量往返、
+GEMM、SDPA、卷积回退和 43 元素 `torch.sinc` 的 NVRTC 冷缓存执行。
+设备属性按 CUDA 13 头文件填写，新增 Runtime 入口保留原 kernel 标识与计数，
+不支持的 Driver export table 返回 `CUDA_ERROR_NOT_SUPPORTED` 并清空输出。
+cuDNN 仍未被拦截；上述测试在运算前禁用 cuDNN 和 cuDNN SDPA：
+
+```python
+torch.backends.cudnn.enabled = False
+torch.backends.cuda.enable_cudnn_sdp(False)
+```
+
+验证命令（需要 pytest、C 编译器和 CUDA 13 头文件；PyTorch 冒烟测试另需 cu130 构建）：
+
+```bash
+CUDA_13_INCLUDE=/path/to/cuda-13/include PYTHONPATH=src \
+  python -m pytest -q tests/test_cuda_interposer.py tests/test_cuda13_interposer.py
+```
+
+这些检查验证 ABI、调用链和输出形状，不验证 GPU 数值计算、CUDA Graph 回放或 GPU 估时准确度。
+
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
 ```python
