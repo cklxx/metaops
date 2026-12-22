@@ -633,7 +633,11 @@ def evaluate_io_and_memory(
         rf = ref_summary.get("checkpoint", {}).get("files", {})
         cf = cand_summary.get("checkpoint", {}).get("files", {})
         shard_keys = sorted(
-            {k for k in set(rf) | set(cf) if k.endswith(".distcp") or k.endswith(".pt")}
+            {
+                k
+                for k in set(rf) | set(cf)
+                if k.endswith((".distcp", ".safetensors", ".pt", ".pth", ".bin"))
+            }
         )
         if shard_keys:
             ref_shard_b = sum(rf.get(k, 0) for k in shard_keys)

@@ -165,12 +165,17 @@ class SmallControlPlaneMode(TorchDispatchMode):
         # Inspect tensor inputs and device kwarg
         flat_args, _ = tree_flatten((args, kwargs))
         cuda_tensors: list[torch.Tensor] = []
+        total_cuda_bytes = 0
         for item in flat_args:
             if isinstance(item, torch.Tensor):
-                if _tensor_nbytes(item) > self.max_bytes:
+                nb = _tensor_nbytes(item)
+                if nb > self.max_bytes:
                     return func(*args, **kwargs)
                 if item.device.type == "cuda":
                     cuda_tensors.append(item)
+                    total_cuda_bytes += nb
+        if total_cuda_bytes > self.max_bytes:
+            return func(*args, **kwargs)
 
         target_dev: torch.device | None = None
         dev_kw = kwargs.get("device")
@@ -201,8 +206,6 @@ class SmallControlPlaneMode(TorchDispatchMode):
                     "where",
                     "tril",
                     "triu",
-                    "cat",
-                    "stack",
                     "eq",
                     "ne",
                     "lt",
@@ -278,6 +281,7 @@ class SmallControlPlaneMode(TorchDispatchMode):
                 if isinstance(obj, torch.Tensor) and obj.device.type == "cpu":
                     if _tensor_nbytes(obj) <= self.max_bytes:
                         return obj.to(target_dev)
+                    return torch.empty(obj.shape, dtype=obj.dtype, device=target_dev)
                 return obj
 
             return tree_map(_to_cuda, res_cpu)
