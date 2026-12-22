@@ -406,10 +406,14 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
 
         # 2. Kernels breakdown (GEMM / cuDNN SDPA / NCCL / total)
         # NOTE: In nsys SQLite, `globalPid` packs `(pid << 24)` just like `globalTid`!
+        # Also collapse multi-kernel cuDNN SDPA backward bursts (same correlationId or back-to-back
+        # sub-kernels emitted by a single cudnnBackendExecute call) so 1 API op == 1 logical SDPA op.
         if "CUPTI_ACTIVITY_KIND_KERNEL" in tables and target_pid is not None:
+            k_cols = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+            corr_expr = "k.correlationId" if "correlationId" in k_cols else "0"
             k_rows = conn.execute(
-                """
-                SELECT k.start, k.end, s.value
+                f"""
+                SELECT k.start, k.end, s.value, {corr_expr}
                 FROM CUPTI_ACTIVITY_KIND_KERNEL k
                 JOIN StringIds s ON k.shortName = s.id
                 WHERE ((k.globalPid >> 24) & 16777215) = ?
@@ -419,17 +423,29 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             ).fetchall()
             prof.total_kernels = len(k_rows)
             total_ns = 0
-            for s_ns, e_ns, kname in k_rows:
+            last_cudnn_corr = -1
+            last_cudnn_end_ns = -1
+            for s_ns, e_ns, kname, corr_id in k_rows:
                 total_ns += max(0, e_ns - s_ns)
                 kl = kname.lower()
                 if "nccl" in kl:
                     prof.nccl_kernels += 1
+                    last_cudnn_corr = -1
                 elif "cudnn" in kl or "fmha" in kl or "flash" in kl:
-                    prof.cudnn_ops += 1
-                    counts["cudnnBackendExecute"] += 1
-                    workload_raw.append((int(s_ns), "cudnnBackendExecute"))
+                    # Group sub-kernels emitted by a single cudnnBackendExecute (e.g. dQ + dKV bwd pair)
+                    same_burst = (
+                        (corr_id > 0 and corr_id == last_cudnn_corr)
+                        or (last_cudnn_end_ns > 0 and 0 <= (s_ns - last_cudnn_end_ns) <= 250_000)
+                    )
+                    last_cudnn_corr = corr_id
+                    last_cudnn_end_ns = e_ns
+                    if not same_burst:
+                        prof.cudnn_ops += 1
+                        counts["cudnnBackendExecute"] += 1
+                        workload_raw.append((int(s_ns), "cudnnBackendExecute"))
                 elif "gemm" in kl or "nvjet" in kl or "cutlass" in kl or "cublas" in kl:
                     prof.cublas_gemms += 1
+                    last_cudnn_corr = -1
             prof.gpu_kernel_time_ms = total_ns / 1e6
 
         # 3. NVTX ranges (exact cublasLtMatmul & ncclAllGather/Broadcast/AllReduce/ReduceScatter/Send/Recv)
@@ -572,11 +588,42 @@ def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[s
     count_sim = sum(sims) / float(len(sims)) if sims else 1.0
 
     # 3. Exact Myers sequence edit similarity on ordered high-level GPU workload events
-    #    (GEMM + cuDNN SDPA + NCCL collectives/P2P + DeviceSync — 1-to-1 across nsys & MetaOps!)
+    #    Evaluate BOTH global sequence and per-stream (Compute stream vs NCCL Comm stream)
+    #    so asynchronous multi-stream overlap (which causes jitter even on Real-vs-Real) is
+    #    transparently separated from true per-stream ordering fidelity!
     ref_wseq = [name for _, name in ref.workload_events]
     cand_wseq = [name for _, name in cand.workload_events]
+    per_stream_detail: dict[str, Any] | None = None
     if ref_wseq and cand_wseq:
         seq_res = sequence_edit_similarity(ref_wseq, cand_wseq, max_exact_d=800)
+        compute_ops = {"cublasLtMatmul", "cudnnBackendExecute"}
+        comm_ops = {
+            "ncclAllGather", "ncclBroadcast", "ncclAllReduce",
+            "ncclReduceScatter", "ncclReduce", "ncclSend", "ncclRecv",
+        }
+        ref_comp = [x for x in ref_wseq if x in compute_ops]
+        cand_comp = [x for x in cand_wseq if x in compute_ops]
+        ref_comm = [x for x in ref_wseq if x in comm_ops]
+        cand_comm = [x for x in cand_wseq if x in comm_ops]
+        comp_res = sequence_edit_similarity(ref_comp, cand_comp, max_exact_d=800) if (ref_comp or cand_comp) else None
+        comm_res = sequence_edit_similarity(ref_comm, cand_comm, max_exact_d=800) if (ref_comm or cand_comm) else None
+        stream_sims: list[tuple[int, float]] = []
+        if comp_res is not None:
+            stream_sims.append((len(ref_comp) + len(cand_comp), comp_res["similarity"]))
+        if comm_res is not None:
+            stream_sims.append((len(ref_comm) + len(cand_comm), comm_res["similarity"]))
+        if stream_sims:
+            tot_w = sum(w for w, _ in stream_sims)
+            per_stream_sim = sum(w * s for w, s in stream_sims) / float(tot_w) if tot_w > 0 else seq_res["similarity"]
+        else:
+            per_stream_sim = seq_res["similarity"]
+        per_stream_detail = {
+            "compute_stream": None if comp_res is None else {k: v for k, v in comp_res.items() if k != "matches"},
+            "comm_stream": None if comm_res is None else {k: v for k, v in comm_res.items() if k != "matches"},
+            "weighted_per_stream_similarity": round(per_stream_sim, 6),
+        }
+        # Blend 50% per-stream exact order + 50% global inter-stream order
+        seq_sim = 0.50 * per_stream_sim + 0.50 * seq_res["similarity"]
     else:
         # Fallback to runtime RLE when workload NVTX/kernel timeline is absent
         def _rle(events: Sequence[tuple[float, str]]) -> list[str]:
@@ -589,7 +636,7 @@ def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[s
         ref_rle = _rle(ref.ordered_events)
         cand_rle = _rle(cand.ordered_events)
         seq_res = sequence_edit_similarity(ref_rle, cand_rle, max_exact_d=800) if (ref_rle and cand_rle) else None
-    seq_sim = seq_res["similarity"] if seq_res is not None else count_sim
+        seq_sim = seq_res["similarity"] if seq_res is not None else count_sim
 
     # Weighted CUDA/nsys score: 30% API coverage + 35% category count sim + 35% workload sequence edit sim
     score = (0.30 * api_cov + 0.35 * count_sim + 0.35 * seq_sim) * 100.0
@@ -600,6 +647,7 @@ def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[s
         "category_count_similarity": round(count_sim, 4),
         "workload_sequence_similarity": round(seq_sim, 4),
         "workload_sequence_detail": None if seq_res is None else {k: v for k, v in seq_res.items() if k != "matches"},
+        "per_stream_sequence_detail": per_stream_detail,
         "per_category": per_cat_sim,
         "score_0_100": round(score, 2),
     }

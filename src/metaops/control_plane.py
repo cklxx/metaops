@@ -189,37 +189,29 @@ class SmallControlPlaneMode(TorchDispatchMode):
         if target_dev is None:
             return func(*args, **kwargs)
 
-        # For float tensors (e.g., small layer norms/activations), skip non-integer arithmetic
-        # except pure scalar/1D reductions, comparisons, copy_/to_copy, fill_/zero_, and masking,
-        # so regular float math stays on native CUDA/C++.
+        # Strictly restrict CPU fallback to integer/bool control-plane tensors (shapes, lengths,
+        # offsets, masks, c10d object_sizes_tensor) plus scalar finiteness checks (<= 8 elems).
+        # Keeping regular float activations/grads 100% on native C++/CUDA avoids spurious tiny
+        # cudaMemcpyAsync roundtrips and preserves exact kernel launch & memcpy fidelity.
         if cuda_tensors:
             all_int_or_bool = all(t.dtype in _INTEGER_OR_BOOL_DTYPES for t in cuda_tensors)
-            all_tiny_scalar = all(t.numel() <= 64 for t in cuda_tensors)
-            if not all_int_or_bool and not all_tiny_scalar:
-                if base_name not in {
-                    "copy_",
-                    "_to_copy",
-                    "fill_",
-                    "zero_",
-                    "masked_fill",
-                    "masked_fill_",
-                    "where",
-                    "tril",
-                    "triu",
-                    "eq",
-                    "ne",
-                    "lt",
-                    "le",
-                    "gt",
-                    "ge",
-                    "isnan",
-                    "isinf",
-                    "isfinite",
-                    "sum",
-                    "max",
-                    "min",
-                }:
+            if not all_int_or_bool:
+                is_tiny_finite_check = (
+                    base_name in {"isnan", "isinf", "isfinite"}
+                    and all(t.numel() <= 8 for t in cuda_tensors)
+                )
+                if not is_tiny_finite_check:
                     return func(*args, **kwargs)
+        elif base_name in {"arange", "linspace", "full", "zeros", "ones"}:
+            # Only intercept factory ops producing integer/bool control-plane tensors!
+            req_dtype = kwargs.get("dtype")
+            if req_dtype is not None and req_dtype not in _INTEGER_OR_BOOL_DTYPES:
+                return func(*args, **kwargs)
+            if req_dtype is None and base_name in {"linspace", "zeros", "ones"}:
+                # Default dtype for zeros/ones/linspace is float32 -> keep native on CUDA
+                return func(*args, **kwargs)
+            if req_dtype is None and base_name == "full" and len(args) >= 2 and isinstance(args[1], float):
+                return func(*args, **kwargs)
 
         # Check factory size estimate for arange/full/zeros/ones/linspace
         if not cuda_tensors and base_name in {"arange", "linspace", "full", "zeros", "ones"}:
