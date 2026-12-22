@@ -497,7 +497,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable tiny control-plane CPU fallback (pure C-only mode)",
     )
     p_run.add_argument("--api-log", default=None, help="Dump per-API call counts JSON to path (supports %%r / %%p)")
+    p_run.add_argument("--trace-log", default=None, help="Dump ordered timestamped CUDA API JSONL trace to path (supports %%r / %%p)")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+
+    p_eval = sub.add_parser(
+        "evaluate",
+        help="Compute whitebox fidelity score (callwatch edit distance + timing + nsys/CUDA trace + storage bytes)",
+    )
+    p_eval.add_argument("--ref-cw", required=True, help="Reference (Real GPU) callwatch JSON path")
+    p_eval.add_argument("--cand-cw", required=True, help="Candidate (GPU #2 or Zero-GPU Sim) callwatch JSON path")
+    p_eval.add_argument("--ref-summary", default=None, help="Reference run summary JSON (timings/checkpoint/gpu_peak_mib)")
+    p_eval.add_argument("--cand-summary", default=None, help="Candidate run summary JSON")
+    p_eval.add_argument("--ref-nsys", default=None, help="Reference nsys exported SQLite path")
+    p_eval.add_argument("--cand-nsys", default=None, help="Candidate nsys exported SQLite path (for Real-vs-Real)")
+    p_eval.add_argument("--cand-api-log", default=None, help="Candidate Zero-GPU METAOPS_CUDA_API_LOG JSON path")
+    p_eval.add_argument("--cand-trace-log", default=None, help="Candidate Zero-GPU METAOPS_CUDA_TRACE_LOG JSONL path")
+    p_eval.add_argument("--rank", type=int, default=0, help="Rank index to select inside multi-rank nsys SQLite")
+    p_eval.add_argument("--out", default=None, help="Optional output JSON report path")
 
     args = parser.parse_args(argv)
     if args.cmd == "build-cuda-shim":
@@ -531,9 +547,30 @@ def main(argv: list[str] | None = None) -> int:
             paced=args.paced,
             control_plane_cpu=not args.no_control_plane_cpu,
             api_log_path=args.api_log,
+            trace_log_path=args.trace_log,
             prepend_soname_shims=args.soname_shims,
         )
         return int(res.returncode)
+
+    if args.cmd == "evaluate":
+        from .evaluator import evaluate_whitebox_fidelity
+
+        rep = evaluate_whitebox_fidelity(
+            ref_cw_path=Path(args.ref_cw),
+            cand_cw_path=Path(args.cand_cw),
+            ref_summary_path=Path(args.ref_summary) if args.ref_summary else None,
+            cand_summary_path=Path(args.cand_summary) if args.cand_summary else None,
+            ref_nsys_sqlite=Path(args.ref_nsys) if args.ref_nsys else None,
+            cand_nsys_sqlite=Path(args.cand_nsys) if args.cand_nsys else None,
+            cand_api_log_path=Path(args.cand_api_log) if args.cand_api_log else None,
+            cand_trace_log_path=Path(args.cand_trace_log) if args.cand_trace_log else None,
+            rank_index=args.rank,
+        )
+        text = json.dumps(rep, indent=2)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+        print(text)
+        return 0
 
     if args.cmd == "calibrate":
         cal = calibrate_on_gpu(gpu_profile=args.gpu, out_path=Path(args.out), iters=args.iters)

@@ -131,18 +131,42 @@ static void maybe_pace_to_sim_clock(void) {
     pthread_mutex_unlock(&g_state_mu);
 }
 
-/* Whitebox per-API call counter (exported on exit when METAOPS_CUDA_API_LOG is set) */
+/* Whitebox per-API call counter & optional ordered event timeline */
 #define API_COUNTER_SLOTS 256
+#define API_TRACE_MAX 131072
 typedef struct ApiCounterSlot {
     const char *name;
     uint64_t count;
 } ApiCounterSlot;
+typedef struct ApiTraceEntry {
+    double t_us;
+    const char *name;
+} ApiTraceEntry;
 static ApiCounterSlot g_api_counters[API_COUNTER_SLOTS];
+static ApiTraceEntry *g_api_trace = NULL;
+static size_t g_api_trace_len = 0;
+static int g_api_trace_enabled = 0;
+static double g_init_t0_us = 0.0;
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline int is_noisy_getter_api(const char *name) {
+    /* Filter high-frequency stateless queries so the ordered timeline mirrors nsys GPU ops */
+    return (strcmp(name, "cudaGetDevice") == 0 ||
+            strcmp(name, "cudaGetLastError") == 0 ||
+            strcmp(name, "cudaPeekAtLastError") == 0 ||
+            strcmp(name, "cudnnGetVersion") == 0 ||
+            strcmp(name, "cudaGetDeviceCount") == 0);
+}
 
 static void record_api_call(const char *name) {
     if (!name) return;
     pthread_mutex_lock(&g_api_mu);
+    if (g_api_trace_enabled && g_api_trace && g_api_trace_len < API_TRACE_MAX && !is_noisy_getter_api(name)) {
+        double now = now_monotonic_us();
+        g_api_trace[g_api_trace_len].t_us = (g_init_t0_us > 0.0) ? (now - g_init_t0_us) : 0.0;
+        g_api_trace[g_api_trace_len].name = name;
+        g_api_trace_len++;
+    }
     for (int i = 0; i < API_COUNTER_SLOTS; ++i) {
         if (g_api_counters[i].name == name || (g_api_counters[i].name && strcmp(g_api_counters[i].name, name) == 0)) {
             g_api_counters[i].count++;
@@ -159,57 +183,75 @@ static void record_api_call(const char *name) {
     pthread_mutex_unlock(&g_api_mu);
 }
 
-__attribute__((destructor))
-static void metaops_dump_api_log(void) {
-    const char *path_tpl = getenv("METAOPS_CUDA_API_LOG");
-    if (!path_tpl || path_tpl[0] == '\0') return;
-    if (g_stats.virtual_alloc_calls == 0 && g_stats.kernel_launches == 0 &&
-        g_stats.nccl_collectives == 0 && g_stats.cufile_reads == 0 && g_stats.cufile_writes == 0) {
-        return; /* Skip parent launcher processes (e.g. torchrun) that did no GPU work */
-    }
-    char out_path[1024];
-    const char *rank_env = getenv("RANK");
-    if (!rank_env) rank_env = getenv("LOCAL_RANK");
-    if (!rank_env) rank_env = "0";
-    /* Replace %r with rank and %p with pid if present */
+static void format_rank_path(char *out_path, size_t out_cap, const char *path_tpl, const char *rank_env) {
     size_t wi = 0;
-    for (size_t ri = 0; path_tpl[ri] && wi + 32 < sizeof(out_path); ++ri) {
+    for (size_t ri = 0; path_tpl[ri] && wi + 32 < out_cap; ++ri) {
         if (path_tpl[ri] == '%' && path_tpl[ri + 1] == 'r') {
-            wi += (size_t)snprintf(out_path + wi, sizeof(out_path) - wi, "%s", rank_env);
+            wi += (size_t)snprintf(out_path + wi, out_cap - wi, "%s", rank_env);
             ri++;
         } else if (path_tpl[ri] == '%' && path_tpl[ri + 1] == 'p') {
-            wi += (size_t)snprintf(out_path + wi, sizeof(out_path) - wi, "%d", (int)getpid());
+            wi += (size_t)snprintf(out_path + wi, out_cap - wi, "%d", (int)getpid());
             ri++;
         } else {
             out_path[wi++] = path_tpl[ri];
         }
     }
     out_path[wi] = '\0';
-    FILE *fp = fopen(out_path, "w");
-    if (!fp) return;
-    fprintf(fp, "{\n  \"pid\": %d,\n  \"rank\": \"%s\",\n  \"stats\": {\n", (int)getpid(), rank_env);
-    fprintf(fp, "    \"kernel_launches\": %llu,\n", (unsigned long long)g_stats.kernel_launches);
-    fprintf(fp, "    \"cublas_gemms\": %llu,\n", (unsigned long long)g_stats.cublas_gemms);
-    fprintf(fp, "    \"nccl_collectives\": %llu,\n", (unsigned long long)g_stats.nccl_collectives);
-    fprintf(fp, "    \"cufile_reads\": %llu,\n", (unsigned long long)g_stats.cufile_reads);
-    fprintf(fp, "    \"cufile_writes\": %llu,\n", (unsigned long long)g_stats.cufile_writes);
-    fprintf(fp, "    \"virtual_alloc_calls\": %llu,\n", (unsigned long long)g_stats.virtual_alloc_calls);
-    fprintf(fp, "    \"virtual_peak_bytes\": %llu,\n", (unsigned long long)g_stats.virtual_peak_bytes);
-    fprintf(fp, "    \"h2d_bytes\": %llu,\n", (unsigned long long)g_stats.h2d_bytes);
-    fprintf(fp, "    \"d2h_bytes\": %llu,\n", (unsigned long long)g_stats.d2h_bytes);
-    fprintf(fp, "    \"sim_gemm_us\": %.3f,\n", g_stats.sim_gemm_us);
-    fprintf(fp, "    \"sim_kernel_us\": %.3f,\n", g_stats.sim_kernel_us);
-    fprintf(fp, "    \"sim_nccl_us\": %.3f,\n", g_stats.sim_nccl_us);
-    fprintf(fp, "    \"sim_cufile_us\": %.3f,\n", g_stats.sim_cufile_us);
-    fprintf(fp, "    \"sim_total_us\": %.3f\n  },\n  \"api_counts\": {\n", g_stats.sim_total_us);
-    int first = 1;
-    for (int i = 0; i < API_COUNTER_SLOTS; ++i) {
-        if (!g_api_counters[i].name) break;
-        fprintf(fp, "%s    \"%s\": %llu", first ? "" : ",\n", g_api_counters[i].name, (unsigned long long)g_api_counters[i].count);
-        first = 0;
+}
+
+__attribute__((destructor))
+static void metaops_dump_api_log(void) {
+    const char *path_tpl = getenv("METAOPS_CUDA_API_LOG");
+    const char *trace_tpl = getenv("METAOPS_CUDA_TRACE_LOG");
+    if ((!path_tpl || path_tpl[0] == '\0') && (!trace_tpl || trace_tpl[0] == '\0')) return;
+    if (g_stats.virtual_alloc_calls == 0 && g_stats.kernel_launches == 0 &&
+        g_stats.nccl_collectives == 0 && g_stats.cufile_reads == 0 && g_stats.cufile_writes == 0) {
+        return; /* Skip parent launcher processes (e.g. torchrun) that did no GPU work */
     }
-    fprintf(fp, "\n  }\n}\n");
-    fclose(fp);
+    const char *rank_env = getenv("RANK");
+    if (!rank_env) rank_env = getenv("LOCAL_RANK");
+    if (!rank_env) rank_env = "0";
+    if (path_tpl && path_tpl[0] != '\0') {
+        char out_path[1024];
+        format_rank_path(out_path, sizeof(out_path), path_tpl, rank_env);
+        FILE *fp = fopen(out_path, "w");
+        if (fp) {
+            fprintf(fp, "{\n  \"pid\": %d,\n  \"rank\": \"%s\",\n  \"stats\": {\n", (int)getpid(), rank_env);
+            fprintf(fp, "    \"kernel_launches\": %llu,\n", (unsigned long long)g_stats.kernel_launches);
+            fprintf(fp, "    \"cublas_gemms\": %llu,\n", (unsigned long long)g_stats.cublas_gemms);
+            fprintf(fp, "    \"nccl_collectives\": %llu,\n", (unsigned long long)g_stats.nccl_collectives);
+            fprintf(fp, "    \"cufile_reads\": %llu,\n", (unsigned long long)g_stats.cufile_reads);
+            fprintf(fp, "    \"cufile_writes\": %llu,\n", (unsigned long long)g_stats.cufile_writes);
+            fprintf(fp, "    \"virtual_alloc_calls\": %llu,\n", (unsigned long long)g_stats.virtual_alloc_calls);
+            fprintf(fp, "    \"virtual_peak_bytes\": %llu,\n", (unsigned long long)g_stats.virtual_peak_bytes);
+            fprintf(fp, "    \"h2d_bytes\": %llu,\n", (unsigned long long)g_stats.h2d_bytes);
+            fprintf(fp, "    \"d2h_bytes\": %llu,\n", (unsigned long long)g_stats.d2h_bytes);
+            fprintf(fp, "    \"sim_gemm_us\": %.3f,\n", g_stats.sim_gemm_us);
+            fprintf(fp, "    \"sim_kernel_us\": %.3f,\n", g_stats.sim_kernel_us);
+            fprintf(fp, "    \"sim_nccl_us\": %.3f,\n", g_stats.sim_nccl_us);
+            fprintf(fp, "    \"sim_cufile_us\": %.3f,\n", g_stats.sim_cufile_us);
+            fprintf(fp, "    \"sim_total_us\": %.3f\n  },\n  \"api_counts\": {\n", g_stats.sim_total_us);
+            int first = 1;
+            for (int i = 0; i < API_COUNTER_SLOTS; ++i) {
+                if (!g_api_counters[i].name) break;
+                fprintf(fp, "%s    \"%s\": %llu", first ? "" : ",\n", g_api_counters[i].name, (unsigned long long)g_api_counters[i].count);
+                first = 0;
+            }
+            fprintf(fp, "\n  }\n}\n");
+            fclose(fp);
+        }
+    }
+    if (trace_tpl && trace_tpl[0] != '\0' && g_api_trace && g_api_trace_len > 0) {
+        char trace_path[1024];
+        format_rank_path(trace_path, sizeof(trace_path), trace_tpl, rank_env);
+        FILE *tfp = fopen(trace_path, "w");
+        if (tfp) {
+            for (size_t i = 0; i < g_api_trace_len; ++i) {
+                fprintf(tfp, "{\"t_us\":%.1f,\"api\":\"%s\"}\n", g_api_trace[i].t_us, g_api_trace[i].name);
+            }
+            fclose(tfp);
+        }
+    }
 }
 
 static void init_interposer(void) {
@@ -232,6 +274,12 @@ static void init_interposer(void) {
     if (paced && atoi(paced) != 0) g_paced = 1;
     g_last_paced_sim_us = 0.0;
     g_last_paced_wall_us = 0.0;
+    g_init_t0_us = now_monotonic_us();
+    const char *trace_tpl = getenv("METAOPS_CUDA_TRACE_LOG");
+    if (trace_tpl && trace_tpl[0] != '\0') {
+        g_api_trace = (ApiTraceEntry *)calloc(API_TRACE_MAX, sizeof(ApiTraceEntry));
+        if (g_api_trace) g_api_trace_enabled = 1;
+    }
 
     g_ring_buf = (unsigned char *)calloc(1, g_ring_bytes > 0 ? g_ring_bytes : 4096);
     memset(&g_stats, 0, sizeof(g_stats));
@@ -1358,6 +1406,7 @@ static int cuda_dtype_bytes(int dt, int *is_fp8) {
 
 static void record_cublas_gemm(int64_t m, int64_t n, int64_t k, int64_t batch, int dt) {
     ensure_init();
+    record_api_call("cublasLtMatmul");
     int is_fp8 = 0;
     int eb = cuda_dtype_bytes(dt, &is_fp8);
     double us = estimate_gemm_us(m, n, k, batch, eb, is_fp8);
@@ -1509,7 +1558,6 @@ cublasStatus_t cublasLtMatmul(void *lightHandle, void *computeDesc,
                               const void *C, void *Cdesc, void *D, void *Ddesc,
                               const void *algo, void *workspace, size_t workspaceSizeInBytes,
                               cudaStream_t stream) {
-    record_api_call("cublasLtMatmul");
     (void)lightHandle; (void)alpha; (void)A; (void)B; (void)beta; (void)C; (void)Cdesc; (void)D;
     (void)algo; (void)workspace; (void)workspaceSizeInBytes; (void)stream;
     MetaLtLayout *la = (MetaLtLayout *)Adesc;
