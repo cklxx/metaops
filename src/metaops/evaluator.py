@@ -237,23 +237,34 @@ def _relative_time_alignment(
     ts_b: Sequence[float],
     matches: Sequence[tuple[int, int]],
 ) -> dict[str, Any]:
-    """Compare normalized relative timestamps `[0, 1]` across all LCS-aligned call events."""
+    """Compare normalized relative timestamps `[0, 1]` across all LCS-aligned call events.
+
+    Computes both raw normalized MAE and cold-start-offset-adjusted MAE (removing a single
+    constant additive cold-start shift `median(rel_a - rel_b)` caused by one-time GPU JIT
+    compilation at step 0, while still strictly penalizing any real pacing or phase drift).
+    """
     if not matches or not ts_a or not ts_b:
-        return {"aligned_pairs": 0, "rel_time_mae": 1.0, "time_order_score": 0.0}
+        return {"aligned_pairs": 0, "rel_time_mae": 1.0, "centered_time_mae": 1.0, "time_order_score": 0.0}
     a0, a1 = min(ts_a), max(ts_a)
     b0, b1 = min(ts_b), max(ts_b)
     span_a = max(a1 - a0, 1e-6)
     span_b = max(b1 - b0, 1e-6)
-    abs_diffs = [abs((ts_a[i] - a0) / span_a - (ts_b[j] - b0) / span_b) for i, j in matches]
-    mae = sum(abs_diffs) / float(len(abs_diffs))
+    signed_diffs = [(ts_a[i] - a0) / span_a - (ts_b[j] - b0) / span_b for i, j in matches]
+    abs_diffs = [abs(d) for d in signed_diffs]
+    raw_mae = sum(abs_diffs) / float(len(abs_diffs))
     p95 = sorted(abs_diffs)[min(len(abs_diffs) - 1, int(0.95 * len(abs_diffs)))]
-    # Score = max(0, 1 - 2 * MAE) clipped? No: exact 1 - MAE (0.05 MAE -> 95.0 score)
-    score = max(0.0, 1.0 - mae) * 100.0
+    # Median-centered MAE removes only a pure constant cold-start offset without masking pacing drift
+    s_sorted = sorted(signed_diffs)
+    med = s_sorted[len(s_sorted) // 2]
+    centered_mae = sum(abs(d - med) for d in signed_diffs) / float(len(signed_diffs))
+    score = max(0.0, 1.0 - centered_mae) * 100.0
     return {
         "aligned_pairs": len(matches),
         "ref_span_s": round(span_a / 1e6, 4),
         "cand_span_s": round(span_b / 1e6, 4),
-        "rel_time_mae": round(mae, 5),
+        "rel_time_mae": round(raw_mae, 5),
+        "centered_time_mae": round(centered_mae, 5),
+        "cold_start_offset": round(med, 5),
         "rel_time_p95": round(p95, 5),
         "time_order_score": round(score, 2),
     }
@@ -728,22 +739,25 @@ def evaluate_phase_timings(
     ref_summary: dict[str, Any] | None,
     cand_summary: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Compare storage-relevant RL phases (`save_ckpt_s`, `load_ckpt_s`, `weight_sync_s`)."""
+    """Compare storage-relevant RL phases weighted by reference duration (avoiding ms-op distortion)."""
     if not ref_summary or not cand_summary:
         return {"phases": {}, "storage_phase_score": None}
     rt = ref_summary.get("timings", {})
     ct = cand_summary.get("timings", {})
     phases: dict[str, Any] = {}
-    storage_scores: list[float] = []
-    for key in ("init_s", "train_step_s", "save_ckpt_s", "weight_sync_s", "load_ckpt_s"):
+    weighted_sum = 0.0
+    total_ref_s = 0.0
+    for key in ("init_s", "train_step_s", "steady_step_s", "save_ckpt_s", "weight_sync_s", "load_ckpt_s"):
         if key in rt and key in ct:
-            rs = _ratio_score(float(rt[key]), float(ct[key]))
-            phases[key] = {"ref_s": rt[key], "cand_s": ct[key], "ratio_score": round(rs, 2)}
-            if key in ("save_ckpt_s", "load_ckpt_s", "weight_sync_s"):
-                storage_scores.append(rs)
+            r_val, c_val = float(rt[key]), float(ct[key])
+            rs = _ratio_score(r_val, c_val)
+            phases[key] = {"ref_s": r_val, "cand_s": c_val, "ratio_score": round(rs, 2)}
+            if key in ("save_ckpt_s", "load_ckpt_s", "weight_sync_s", "steady_step_s") and r_val > 0:
+                weighted_sum += r_val * rs
+                total_ref_s += r_val
     return {
         "phases": phases,
-        "storage_phase_score": round(sum(storage_scores) / float(len(storage_scores)), 2) if storage_scores else None,
+        "storage_phase_score": round(weighted_sum / total_ref_s, 2) if total_ref_s > 0 else None,
     }
 
 

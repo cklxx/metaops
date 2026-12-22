@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-cpu-and-cuda-shim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (CPU PyTorch + dev tools)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev]"
+
+      - name: Build libmetaops_cuda.so (strict C warnings)
+        run: |
+          metaops build-cuda-shim --out-dir /tmp/metaops_ci_shim --force --soname-shims
+          ls -lh /tmp/metaops_ci_shim/libmetaops_cuda.so
+
+      - name: Run full pytest suite (Zero-GPU CPU node)
+        run: |
+          pytest -v tests/
