@@ -143,10 +143,17 @@ def test_nccl_and_cufile_real_disk_io_via_ring_buffer(tmp_path: Path) -> None:
     lib = ctypes.CDLL(str(so))
     reset_cuda_interposer_stats(so)
 
-    # 1. NCCL AllReduce 32 MiB across 8 ranks
+    class NcclUniqueId(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_char * 128)]
+
+    lib.ncclGetUniqueId.argtypes = [ctypes.POINTER(NcclUniqueId)]
+    lib.ncclGetUniqueId.restype = ctypes.c_int
+    lib.ncclCommInitRank.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, NcclUniqueId, ctypes.c_int]
+    lib.ncclCommInitRank.restype = ctypes.c_int
+
+    # 1. Single-process NCCL AllReduce 32 MiB timing (empty uid => no cross-proc barrier, Hockney timing for 8 ranks)
     comm = ctypes.c_void_p()
-    uid = (ctypes.c_char * 128)()
-    assert lib.ncclGetUniqueId(uid) == 0
+    uid = NcclUniqueId()
     assert lib.ncclCommInitRank(ctypes.byref(comm), 8, uid, 0) == 0
     assert lib.ncclAllReduce(None, None, ctypes.c_size_t(16 * 1024 * 1024), 9, 0, comm, None) == 0
     assert lib.ncclCommDestroy(comm) == 0
@@ -263,3 +270,157 @@ def test_cuda_interposer_paced_wall_clock(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, f"STDOUT={res.stdout}\nSTDERR={res.stderr}"
     assert "PACED_OK:" in res.stdout
+
+
+def test_nccl_multiprocess_shm_collectives_and_batched_p2p(tmp_path: Path) -> None:
+    """Verify real 2-process POSIX SHM NCCL (Broadcast/AllReduce/AllGather/Group P2P) + cleanup."""
+    so = build_cuda_interposer(out_dir=tmp_path)
+    driver = (
+        "import ctypes, multiprocessing as mp, os\n"
+        "class NcclUniqueId(ctypes.Structure):\n"
+        "    _fields_ = [('internal', ctypes.c_char * 128)]\n"
+        "def _worker(rank, uid_bytes, q):\n"
+        "    lib = ctypes.CDLL(None)\n"
+        "    lib.ncclCommInitRank.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, NcclUniqueId, ctypes.c_int]\n"
+        "    lib.ncclCommInitRank.restype = ctypes.c_int\n"
+        "    uid = NcclUniqueId(internal=uid_bytes)\n"
+        "    comm = ctypes.c_void_p()\n"
+        "    assert lib.ncclCommInitRank(ctypes.byref(comm), 2, uid, rank) == 0\n"
+        "    # 1. Broadcast int64[2] from rank 0 -> rank 1\n"
+        "    b = (ctypes.c_int64 * 2)(101, 202) if rank == 0 else (ctypes.c_int64 * 2)(0, 0)\n"
+        "    assert lib.ncclBroadcast(b, b, ctypes.c_size_t(2), 4, 0, comm, None) == 0\n"
+        "    assert list(b) == [101, 202], f'rank={rank} bcast={list(b)}'\n"
+        "    # 2. AllReduce Sum & Max on int64[2]\n"
+        "    s = (ctypes.c_int64 * 2)(10 + rank, 50 * (rank + 1))\n"
+        "    out_sum = (ctypes.c_int64 * 2)(0, 0)\n"
+        "    assert lib.ncclAllReduce(s, out_sum, ctypes.c_size_t(2), 4, 0, comm, None) == 0\n"
+        "    assert list(out_sum) == [21, 150], f'rank={rank} sum={list(out_sum)}'\n"
+        "    out_max = (ctypes.c_int64 * 2)(0, 0)\n"
+        "    assert lib.ncclAllReduce(s, out_max, ctypes.c_size_t(2), 4, 2, comm, None) == 0\n"
+        "    assert list(out_max) == [11, 100], f'rank={rank} max={list(out_max)}'\n"
+        "    # 3. AllGather int64[1] -> int64[2]\n"
+        "    ag_in = (ctypes.c_int64 * 1)(700 + rank)\n"
+        "    ag_out = (ctypes.c_int64 * 2)(0, 0)\n"
+        "    assert lib.ncclAllGather(ag_in, ag_out, ctypes.c_size_t(1), 4, comm, None) == 0\n"
+        "    assert list(ag_out) == [700, 701], f'rank={rank} ag={list(ag_out)}'\n"
+        "    # 4. Batched ncclGroupStart + ncclSend/ncclRecv + ncclGroupEnd (dcp.save gather_object pattern)\n"
+        "    assert lib.ncclGroupStart() == 0\n"
+        "    if rank == 0:\n"
+        "        r0 = (ctypes.c_uint8 * 4)(0, 0, 0, 0)\n"
+        "        r1 = (ctypes.c_uint8 * 4)(0, 0, 0, 0)\n"
+        "        s0 = (ctypes.c_uint8 * 4)(1, 2, 3, 4)\n"
+        "        assert lib.ncclSend(s0, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "        assert lib.ncclRecv(r0, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "        assert lib.ncclRecv(r1, ctypes.c_size_t(4), 1, 1, comm, None) == 0\n"
+        "        assert lib.ncclGroupEnd() == 0\n"
+        "        assert list(r0) == [1, 2, 3, 4] and list(r1) == [5, 6, 7, 8], (list(r0), list(r1))\n"
+        "    else:\n"
+        "        s1 = (ctypes.c_uint8 * 4)(5, 6, 7, 8)\n"
+        "        assert lib.ncclSend(s1, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "        assert lib.ncclGroupEnd() == 0\n"
+        "    assert lib.ncclCommDestroy(comm) == 0\n"
+        "    q.put((rank, 'OK'))\n"
+        "if __name__ == '__main__':\n"
+        "    lib = ctypes.CDLL(None)\n"
+        "    lib.ncclGetUniqueId.argtypes = [ctypes.POINTER(NcclUniqueId)]\n"
+        "    uid = NcclUniqueId()\n"
+        "    assert lib.ncclGetUniqueId(ctypes.byref(uid)) == 0\n"
+        "    shm_name = uid.internal.split(b'\\x00', 1)[0].decode()\n"
+        "    q = mp.Queue()\n"
+        "    p0 = mp.Process(target=_worker, args=(0, bytes(uid.internal), q))\n"
+        "    p1 = mp.Process(target=_worker, args=(1, bytes(uid.internal), q))\n"
+        "    p0.start(); p1.start()\n"
+        "    p0.join(15); p1.join(15)\n"
+        "    assert p0.exitcode == 0 and p1.exitcode == 0, (p0.exitcode, p1.exitcode)\n"
+        "    res = sorted([q.get(timeout=5), q.get(timeout=5)])\n"
+        "    assert res == [(0, 'OK'), (1, 'OK')], res\n"
+        "    assert not os.path.exists('/dev/shm' + shm_name), f'SHM leaked: {shm_name}'\n"
+        "    print('SHM_NCCL_OK')\n"
+    )
+    res = run_with_cuda_interposer(
+        [sys.executable, "-c", driver],
+        lib_path=so,
+        gpu_profile="h20",
+        num_gpus=2,
+        control_plane_cpu=False,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"STDOUT={res.stdout}\nSTDERR={res.stderr}"
+    assert "SHM_NCCL_OK" in res.stdout
+
+
+def test_cudnn9_cub_func_attrs_nvml_and_api_log(tmp_path: Path) -> None:
+    """Verify CUB cudaFuncGetAttributes, NVML NUMA stubs, libcudnn.so.9 SDPA stubs, and API JSON log."""
+    so = build_cuda_interposer(out_dir=tmp_path)
+    api_log = tmp_path / "api_rank_%r.json"
+    code = (
+        "import ctypes, struct\n"
+        "lib = ctypes.CDLL(None)\n"
+        "# 1. cudaFuncGetAttributes (ptxVersion@32=90, binaryVersion@36=90, maxDynamicSharedSizeBytes@44=232448)\n"
+        "buf = (ctypes.c_ubyte * 144)()\n"
+        "assert lib.cudaFuncGetAttributes(buf, ctypes.c_void_p(0x1234)) == 0\n"
+        "max_thr, num_regs, ptx, binv = struct.unpack_from('<iiii', bytes(buf), 24)\n"
+        "max_dyn_smem = struct.unpack_from('<i', bytes(buf), 44)[0]\n"
+        "assert (max_thr, num_regs, ptx, binv, max_dyn_smem) == (1024, 32, 90, 90, 232448)\n"
+        "# 2. NVML NUMA path\n"
+        "nvml = ctypes.CDLL('libnvidia-ml.so.1')\n"
+        "assert nvml.nvmlInitWithFlags(0) == 0\n"
+        "dev = ctypes.c_void_p()\n"
+        "assert nvml.nvmlDeviceGetHandleByIndex_v2(1, ctypes.byref(dev)) == 0\n"
+        "idx = ctypes.c_uint(99)\n"
+        "assert nvml.nvmlDeviceGetIndex(dev, ctypes.byref(idx)) == 0\n"
+        "assert idx.value == 1\n"
+        "assert nvml.nvmlDeviceSetCpuAffinity(dev) == 0\n"
+        "# 3. libcudnn.so.9 SDPA backend stubs\n"
+        "cudnn = ctypes.CDLL('libcudnn.so.9')\n"
+        "assert cudnn.cudnnGetVersion() >= 90000\n"
+        "h = ctypes.c_void_p()\n"
+        "assert cudnn.cudnnCreate(ctypes.byref(h)) == 0\n"
+        "desc = ctypes.c_void_p()\n"
+        "assert cudnn.cudnnBackendCreateDescriptor(1, ctypes.byref(desc)) == 0\n"
+        "cnt = ctypes.c_int64(-1)\n"
+        "val = ctypes.c_int32(99)\n"
+        "assert cudnn.cudnnBackendGetAttribute(desc, 304, 1, ctypes.c_int64(1), ctypes.byref(cnt), ctypes.byref(val)) == 0\n"
+        "assert cnt.value == 1 and val.value == 0\n"
+        "assert cudnn.cudnnBackendDestroyDescriptor(desc) == 0\n"
+        "assert cudnn.cudnnDestroy(h) == 0\n"
+        "# Trigger 1 alloc so API log is dumped on exit\n"
+        "p = ctypes.c_void_p()\n"
+        "assert lib.cudaMalloc(ctypes.byref(p), ctypes.c_size_t(1024)) == 0\n"
+        "assert lib.cudaFree(p) == 0\n"
+        "print('CUDNN_NVML_LOG_OK')\n"
+    )
+    res = run_with_cuda_interposer(
+        [sys.executable, "-c", code],
+        lib_path=so,
+        gpu_profile="h20",
+        num_gpus=2,
+        control_plane_cpu=False,
+        api_log_path=api_log,
+        extra_env={"RANK": "0"},
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"STDOUT={res.stdout}\nSTDERR={res.stderr}"
+    assert "CUDNN_NVML_LOG_OK" in res.stdout
+
+    import json
+
+    log_file = tmp_path / "api_rank_0.json"
+    assert log_file.is_file()
+    data = json.loads(log_file.read_text(encoding="utf-8"))
+    assert data["rank"] == "0"
+    assert data["api_counts"]["cudaMalloc"] >= 1
+    assert data["api_counts"]["cudnnCreate"] >= 1
+    assert data["api_counts"]["nvmlInitWithFlags"] >= 1
+    assert data["api_counts"]["cudaFuncGetAttributes"] >= 1
+
+
+def test_small_control_plane_mode_cpu_safety() -> None:
+    import torch
+    from metaops.control_plane import SmallControlPlaneMode
+
+    mode = SmallControlPlaneMode(max_bytes=65536)
+    with mode:
+        x = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        assert int(x.sum().item()) == 10
+        assert torch.cumsum(x, dim=0).tolist() == [1, 3, 6, 10]

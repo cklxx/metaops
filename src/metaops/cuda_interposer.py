@@ -92,6 +92,7 @@ SONAME_SHIM_TARGETS: tuple[str, ...] = (
     "libcudart.so.12",
     "libcublas.so.12",
     "libcublasLt.so.12",
+    "libcudnn.so.9",
     "libcuda.so.1",
     "libnccl.so.2",
     "libcufile.so.0",
@@ -169,6 +170,7 @@ def build_cuda_interposer(
             "-o",
             str(tmp_so),
             "-ldl",
+            "-lrt",
             "-lpthread",
             "-lm",
         ]
@@ -266,6 +268,8 @@ def cuda_interposer_env(
     ring_mib: int = 16,
     trace: bool = False,
     paced: bool = False,
+    control_plane_cpu: bool = True,
+    api_log_path: str | Path | None = None,
     base_env: Mapping[str, str] | None = None,
     prepend_soname_shims: bool = False,
 ) -> dict[str, str]:
@@ -298,6 +302,14 @@ def cuda_interposer_env(
         env["METAOPS_CUDA_TRACE"] = "1"
     if paced:
         env["METAOPS_CUDA_PACED"] = "1"
+    if api_log_path is not None:
+        env["METAOPS_CUDA_API_LOG"] = str(api_log_path)
+    if control_plane_cpu:
+        env["METAOPS_CUDA_CONTROL_PLANE_CPU"] = "1"
+        hook_dir = Path(__file__).resolve().parent / "_blackbox_hook"
+        if hook_dir.is_dir():
+            existing_pp = env.get("PYTHONPATH", "").strip()
+            env["PYTHONPATH"] = f"{hook_dir}:{existing_pp}" if existing_pp else str(hook_dir)
     return env
 
 
@@ -311,6 +323,8 @@ def run_with_cuda_interposer(
     ring_mib: int = 16,
     trace: bool = False,
     paced: bool = False,
+    control_plane_cpu: bool = True,
+    api_log_path: str | Path | None = None,
     prepend_soname_shims: bool = False,
     extra_env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
@@ -329,6 +343,8 @@ def run_with_cuda_interposer(
         ring_mib=ring_mib,
         trace=trace,
         paced=paced,
+        control_plane_cpu=control_plane_cpu,
+        api_log_path=api_log_path,
         base_env=base,
         prepend_soname_shims=prepend_soname_shims,
     )

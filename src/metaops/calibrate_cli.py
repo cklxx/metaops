@@ -491,6 +491,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--soname-shims", action="store_true", help="Prepend SONAME shims to LD_LIBRARY_PATH")
     p_run.add_argument("--trace", action="store_true", help="Enable METAOPS_CUDA_TRACE stderr tracing")
     p_run.add_argument("--paced", action="store_true", help="Pace wall-clock syncs to simulated GPU time")
+    p_run.add_argument(
+        "--no-control-plane-cpu",
+        action="store_true",
+        help="Disable tiny control-plane CPU fallback (pure C-only mode)",
+    )
+    p_run.add_argument("--api-log", default=None, help="Dump per-API call counts JSON to path (supports %%r / %%p)")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
     args = parser.parse_args(argv)
@@ -523,6 +529,8 @@ def main(argv: list[str] | None = None) -> int:
             ring_mib=args.ring_mib,
             trace=args.trace,
             paced=args.paced,
+            control_plane_cpu=not args.no_control_plane_cpu,
+            api_log_path=args.api_log,
             prepend_soname_shims=args.soname_shims,
         )
         return int(res.returncode)

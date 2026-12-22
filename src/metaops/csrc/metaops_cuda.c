@@ -22,6 +22,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -29,7 +30,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <stddef.h>
 #include <unistd.h>
 
 /* --------------------------------------------------------------------------
@@ -126,6 +129,87 @@ static void maybe_pace_to_sim_clock(void) {
         g_last_paced_wall_us = now_wall;
     }
     pthread_mutex_unlock(&g_state_mu);
+}
+
+/* Whitebox per-API call counter (exported on exit when METAOPS_CUDA_API_LOG is set) */
+#define API_COUNTER_SLOTS 256
+typedef struct ApiCounterSlot {
+    const char *name;
+    uint64_t count;
+} ApiCounterSlot;
+static ApiCounterSlot g_api_counters[API_COUNTER_SLOTS];
+static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void record_api_call(const char *name) {
+    if (!name) return;
+    pthread_mutex_lock(&g_api_mu);
+    for (int i = 0; i < API_COUNTER_SLOTS; ++i) {
+        if (g_api_counters[i].name == name || (g_api_counters[i].name && strcmp(g_api_counters[i].name, name) == 0)) {
+            g_api_counters[i].count++;
+            pthread_mutex_unlock(&g_api_mu);
+            return;
+        }
+        if (g_api_counters[i].name == NULL) {
+            g_api_counters[i].name = name;
+            g_api_counters[i].count = 1;
+            pthread_mutex_unlock(&g_api_mu);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_api_mu);
+}
+
+__attribute__((destructor))
+static void metaops_dump_api_log(void) {
+    const char *path_tpl = getenv("METAOPS_CUDA_API_LOG");
+    if (!path_tpl || path_tpl[0] == '\0') return;
+    if (g_stats.virtual_alloc_calls == 0 && g_stats.kernel_launches == 0 &&
+        g_stats.nccl_collectives == 0 && g_stats.cufile_reads == 0 && g_stats.cufile_writes == 0) {
+        return; /* Skip parent launcher processes (e.g. torchrun) that did no GPU work */
+    }
+    char out_path[1024];
+    const char *rank_env = getenv("RANK");
+    if (!rank_env) rank_env = getenv("LOCAL_RANK");
+    if (!rank_env) rank_env = "0";
+    /* Replace %r with rank and %p with pid if present */
+    size_t wi = 0;
+    for (size_t ri = 0; path_tpl[ri] && wi + 32 < sizeof(out_path); ++ri) {
+        if (path_tpl[ri] == '%' && path_tpl[ri + 1] == 'r') {
+            wi += (size_t)snprintf(out_path + wi, sizeof(out_path) - wi, "%s", rank_env);
+            ri++;
+        } else if (path_tpl[ri] == '%' && path_tpl[ri + 1] == 'p') {
+            wi += (size_t)snprintf(out_path + wi, sizeof(out_path) - wi, "%d", (int)getpid());
+            ri++;
+        } else {
+            out_path[wi++] = path_tpl[ri];
+        }
+    }
+    out_path[wi] = '\0';
+    FILE *fp = fopen(out_path, "w");
+    if (!fp) return;
+    fprintf(fp, "{\n  \"pid\": %d,\n  \"rank\": \"%s\",\n  \"stats\": {\n", (int)getpid(), rank_env);
+    fprintf(fp, "    \"kernel_launches\": %llu,\n", (unsigned long long)g_stats.kernel_launches);
+    fprintf(fp, "    \"cublas_gemms\": %llu,\n", (unsigned long long)g_stats.cublas_gemms);
+    fprintf(fp, "    \"nccl_collectives\": %llu,\n", (unsigned long long)g_stats.nccl_collectives);
+    fprintf(fp, "    \"cufile_reads\": %llu,\n", (unsigned long long)g_stats.cufile_reads);
+    fprintf(fp, "    \"cufile_writes\": %llu,\n", (unsigned long long)g_stats.cufile_writes);
+    fprintf(fp, "    \"virtual_alloc_calls\": %llu,\n", (unsigned long long)g_stats.virtual_alloc_calls);
+    fprintf(fp, "    \"virtual_peak_bytes\": %llu,\n", (unsigned long long)g_stats.virtual_peak_bytes);
+    fprintf(fp, "    \"h2d_bytes\": %llu,\n", (unsigned long long)g_stats.h2d_bytes);
+    fprintf(fp, "    \"d2h_bytes\": %llu,\n", (unsigned long long)g_stats.d2h_bytes);
+    fprintf(fp, "    \"sim_gemm_us\": %.3f,\n", g_stats.sim_gemm_us);
+    fprintf(fp, "    \"sim_kernel_us\": %.3f,\n", g_stats.sim_kernel_us);
+    fprintf(fp, "    \"sim_nccl_us\": %.3f,\n", g_stats.sim_nccl_us);
+    fprintf(fp, "    \"sim_cufile_us\": %.3f,\n", g_stats.sim_cufile_us);
+    fprintf(fp, "    \"sim_total_us\": %.3f\n  },\n  \"api_counts\": {\n", g_stats.sim_total_us);
+    int first = 1;
+    for (int i = 0; i < API_COUNTER_SLOTS; ++i) {
+        if (!g_api_counters[i].name) break;
+        fprintf(fp, "%s    \"%s\": %llu", first ? "" : ",\n", g_api_counters[i].name, (unsigned long long)g_api_counters[i].count);
+        first = 0;
+    }
+    fprintf(fp, "\n  }\n}\n");
+    fclose(fp);
 }
 
 static void init_interposer(void) {
@@ -437,18 +521,21 @@ static int query_device_attr(int attr, int device) {
 }
 
 cudaError_t cudaGetDeviceCount(int *count) {
+    record_api_call("cudaGetDeviceCount");
     ensure_init();
     if (count) *count = g_num_gpus;
     return 0;
 }
 
 cudaError_t cudaSetDevice(int device) {
+    record_api_call("cudaSetDevice");
     ensure_init();
     t_current_device = (device >= 0 && device < g_num_gpus) ? device : 0;
     return 0;
 }
 
 cudaError_t cudaGetDevice(int *device) {
+    record_api_call("cudaGetDevice");
     ensure_init();
     if (device) *device = t_current_device;
     return 0;
@@ -498,7 +585,7 @@ cudaError_t cudaDeviceGetDefaultMemPool(void **memPool, int device) {
     return 0;
 }
 
-cudaError_t cudaDeviceSynchronize(void) { ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+cudaError_t cudaDeviceSynchronize(void) { record_api_call("cudaDeviceSynchronize"); ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
 cudaError_t cudaRuntimeGetVersion(int *v) { if (v) *v = 12090; return 0; }
 cudaError_t cudaGetLastError(void) { int e = t_last_error; t_last_error = 0; return e; }
@@ -508,17 +595,19 @@ const char *cudaGetErrorString(cudaError_t e) { return e == 0 ? "no error" : "mo
 
 /* Memory */
 cudaError_t cudaMalloc(void **devPtr, size_t size) {
+    record_api_call("cudaMalloc");
     if (!devPtr) return 1;
     *devPtr = vmem_alloc(size, 0);
     return *devPtr ? 0 : 2;
 }
 
 cudaError_t cudaMallocAsync(void **devPtr, size_t size, cudaStream_t hStream) {
+    record_api_call("cudaMallocAsync");
     (void)hStream;
     return cudaMalloc(devPtr, size);
 }
 
-cudaError_t cudaFree(void *devPtr) { vmem_free(devPtr); return 0; }
+cudaError_t cudaFree(void *devPtr) { record_api_call("cudaFree"); vmem_free(devPtr); return 0; }
 cudaError_t cudaFreeAsync(void *devPtr, cudaStream_t hStream) { (void)hStream; vmem_free(devPtr); return 0; }
 
 cudaError_t cudaHostAlloc(void **pHost, size_t size, unsigned int flags) {
@@ -534,6 +623,7 @@ cudaError_t cudaHostRegister(void *ptr, size_t size, unsigned int flags) { (void
 cudaError_t cudaHostUnregister(void *ptr) { (void)ptr; return 0; }
 
 cudaError_t cudaMemGetInfo(size_t *free_mem, size_t *total_mem) {
+    record_api_call("cudaMemGetInfo");
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
     size_t live = g_stats.virtual_live_bytes;
@@ -570,11 +660,13 @@ static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
 }
 
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
+    record_api_call("cudaMemcpy");
     smart_memcpy(dst, src, count, kind);
     return 0;
 }
 
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t count, int kind, cudaStream_t stream) {
+    record_api_call("cudaMemcpyAsync");
     (void)stream;
     smart_memcpy(dst, src, count, kind);
     return 0;
@@ -592,6 +684,7 @@ cudaError_t cudaMemcpyToSymbol(const void *symbol, const void *src, size_t count
 }
 
 cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
+    record_api_call("cudaMemset");
     if (!devPtr || count == 0) return 0;
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
@@ -605,6 +698,7 @@ cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
 }
 
 cudaError_t cudaMemsetAsync(void *devPtr, int value, size_t count, cudaStream_t stream) {
+    record_api_call("cudaMemsetAsync");
     (void)stream;
     return cudaMemset(devPtr, value, count);
 }
@@ -643,9 +737,9 @@ cudaError_t cudaStreamCreate(cudaStream_t *pStream) { if (pStream) *pStream = (c
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *pStream, unsigned int flags) { (void)flags; return cudaStreamCreate(pStream); }
 cudaError_t cudaStreamCreateWithPriority(cudaStream_t *pStream, unsigned int flags, int priority) { (void)flags; (void)priority; return cudaStreamCreate(pStream); }
 cudaError_t cudaStreamDestroy(cudaStream_t stream) { if (stream && (uintptr_t)stream > 0x1000) free(stream); return 0; }
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) { (void)stream; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+cudaError_t cudaStreamSynchronize(cudaStream_t stream) { record_api_call("cudaStreamSynchronize"); (void)stream; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaStreamQuery(cudaStream_t stream) { (void)stream; return 0; }
-cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) { (void)stream; (void)event; (void)flags; return 0; }
+cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) { record_api_call("cudaStreamWaitEvent"); (void)stream; (void)event; (void)flags; return 0; }
 cudaError_t cudaStreamAddCallback(cudaStream_t stream, void (*cb)(cudaStream_t, cudaError_t, void *), void *userData, unsigned int flags) {
     (void)flags;
     if (cb) cb(stream, 0, userData);
@@ -666,6 +760,7 @@ cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, unsigned int flags) {
 }
 cudaError_t cudaEventDestroy(cudaEvent_t event) { free(event); return 0; }
 cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
+    record_api_call("cudaEventRecord");
     (void)stream;
     if (event) event->recorded_us = metaops_cuda_get_sim_us();
     return 0;
@@ -677,6 +772,7 @@ cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, uns
 cudaError_t cudaEventSynchronize(cudaEvent_t event) { (void)event; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
 cudaError_t cudaEventQuery(cudaEvent_t event) { (void)event; return 0; }
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) {
+    record_api_call("cudaEventElapsedTime");
     if (!ms) return 1;
     if (!start || !end) { *ms = 0.0f; return 0; }
     double diff_us = end->recorded_us - start->recorded_us;
@@ -951,6 +1047,7 @@ static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_
 }
 
 cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream) {
+    record_api_call("cudaLaunchKernel");
     (void)stream;
     ensure_init();
     char kname_buf[192] = {0};
@@ -969,6 +1066,7 @@ cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void
 }
 
 cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **args) {
+    record_api_call("cudaLaunchKernelExC");
     ensure_init();
     dim3 g = {1, 1, 1};
     dim3 b = {1, 1, 1};
@@ -995,16 +1093,28 @@ cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **arg
 }
 
 cudaError_t cudaFuncGetAttributes(void *attr, const void *func) {
+    record_api_call("cudaFuncGetAttributes");
     (void)func;
+    ensure_init();
     if (attr) {
         memset(attr, 0, 144);
-        *(int *)((unsigned char *)attr + 24) = 1024; /* maxThreadsPerBlock */
+        int arch_ver = g_hw.major * 10 + g_hw.minor; /* e.g., 90 for Hopper H20 */
+        *(int *)((unsigned char *)attr + 24) = 1024;     /* maxThreadsPerBlock */
+        *(int *)((unsigned char *)attr + 28) = 32;       /* numRegs */
+        *(int *)((unsigned char *)attr + 32) = arch_ver; /* ptxVersion (required by CUB) */
+        *(int *)((unsigned char *)attr + 36) = arch_ver; /* binaryVersion */
+        *(int *)((unsigned char *)attr + 44) = 232448;   /* maxDynamicSharedSizeBytes */
     }
     return 0;
 }
 
 cudaError_t cudaFuncSetAttribute(const void *func, int attr, int value) { (void)func; (void)attr; (void)value; return 0; }
 cudaError_t cudaGetSymbolAddress(void **devPtr, const void *symbol) { (void)symbol; if (devPtr) *devPtr = (void *)symbol; return 0; }
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, const void *func, int blockSize, size_t dynSMem) {
+    (void)func; (void)blockSize; (void)dynSMem;
+    if (numBlocks) *numBlocks = 4;
+    return 0;
+}
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, const void *func, int blockSize, size_t dynSMem, unsigned int flags) {
     (void)func; (void)blockSize; (void)dynSMem; (void)flags;
     if (numBlocks) *numBlocks = 4;
@@ -1399,6 +1509,7 @@ cublasStatus_t cublasLtMatmul(void *lightHandle, void *computeDesc,
                               const void *C, void *Cdesc, void *D, void *Ddesc,
                               const void *algo, void *workspace, size_t workspaceSizeInBytes,
                               cudaStream_t stream) {
+    record_api_call("cublasLtMatmul");
     (void)lightHandle; (void)alpha; (void)A; (void)B; (void)beta; (void)C; (void)Cdesc; (void)D;
     (void)algo; (void)workspace; (void)workspaceSizeInBytes; (void)stream;
     MetaLtLayout *la = (MetaLtLayout *)Adesc;
@@ -1418,15 +1529,57 @@ cublasStatus_t cublasLtMatmul(void *lightHandle, void *computeDesc,
 }
 
 /* --------------------------------------------------------------------------
- * NCCL (libnccl.so.2) with Hockney Collective Timing
+ * NCCL (libnccl.so.2) with Real Cross-Process POSIX SHM Small-Tensor Collectives
+ * + Zero-Copy Large-Tensor Hockney Timing
  * -------------------------------------------------------------------------- */
 
 typedef int ncclResult_t;
+/* CRITICAL x86-64 ABI: ncclUniqueId is a 128-byte struct passed BY VALUE */
+typedef struct ncclUniqueId {
+    char internal[128];
+} ncclUniqueId;
+
+#define META_NCCL_SHM_DATA_BYTES (4ULL * 1024ULL * 1024ULL)
+#define META_NCCL_MAX_RANKS 16
+#define META_NCCL_P2P_SLOT_BYTES (4ULL * 1024ULL * 1024ULL)
+
+typedef struct MetaShmComm {
+    volatile int ready;
+    int nranks;
+    int active_refs;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t barrier_gen;
+    int barrier_arrived;
+    /* P2P mailbox for ncclSend/ncclRecv (used by dist.gather_object / dist.scatter_object_list) */
+    uint64_t p2p_seq[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
+    uint64_t p2p_consumed[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
+    size_t p2p_bytes[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
+    unsigned char p2p_buf[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS][META_NCCL_P2P_SLOT_BYTES];
+    unsigned char data[META_NCCL_SHM_DATA_BYTES];
+} MetaShmComm;
+
+typedef struct PendingRecv {
+    struct MetaNcclComm *comm;
+    int peer;
+    void *recvbuff;
+    size_t bytes;
+} PendingRecv;
+
+#define MAX_PENDING_RECVS 64
+static __thread int t_nccl_group_depth = 0;
+static __thread PendingRecv t_pending_recvs[MAX_PENDING_RECVS];
+static __thread int t_num_pending_recvs = 0;
+
 typedef struct MetaNcclComm {
     int nranks;
     int rank;
+    char shm_name[96];
+    MetaShmComm *shm;
 } MetaNcclComm;
 typedef MetaNcclComm *ncclComm_t;
+
+static uint64_t g_nccl_uid_seq = 0;
 
 static size_t nccl_dtype_bytes(int dt) {
     /* ncclInt8=0, ncclUint8=1, ncclInt32=2, ncclUint32=3, ncclInt64=4, ncclUint64=5,
@@ -1435,6 +1588,185 @@ static size_t nccl_dtype_bytes(int dt) {
     if (dt == 6 || dt == 9) return 2;
     if (dt == 4 || dt == 5 || dt == 8) return 8;
     return 4;
+}
+
+static MetaShmComm *attach_shm_comm(const char *shm_name, int nranks) {
+    if (!shm_name || shm_name[0] != '/' || nranks <= 1) return NULL;
+    int fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)sizeof(MetaShmComm)) != 0) {
+            close(fd);
+            return NULL;
+        }
+        MetaShmComm *s = (MetaShmComm *)mmap(NULL, sizeof(MetaShmComm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (s == MAP_FAILED) return NULL;
+        /* Only zero control header; fresh shm_open+ftruncate is lazily zero-filled by OS */
+        memset(s, 0, offsetof(MetaShmComm, p2p_buf));
+        pthread_mutexattr_t ma;
+        pthread_condattr_t ca;
+        pthread_mutexattr_init(&ma);
+        pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+        pthread_condattr_init(&ca);
+        pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+        pthread_mutex_init(&s->mu, &ma);
+        pthread_cond_init(&s->cv, &ca);
+        pthread_mutexattr_destroy(&ma);
+        pthread_condattr_destroy(&ca);
+        s->nranks = nranks;
+        s->active_refs = 1;
+        __atomic_store_n(&s->ready, 1, __ATOMIC_RELEASE);
+        return s;
+    }
+    /* Another rank created it first; wait until initialized */
+    for (int retry = 0; retry < 5000; ++retry) {
+        fd = shm_open(shm_name, O_RDWR, 0600);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(MetaShmComm)) {
+                MetaShmComm *s = (MetaShmComm *)mmap(NULL, sizeof(MetaShmComm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                close(fd);
+                if (s == MAP_FAILED) return NULL;
+                for (int w = 0; w < 5000; ++w) {
+                    if (__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) == 1) {
+                        pthread_mutex_lock(&s->mu);
+                        s->active_refs++;
+                        pthread_mutex_unlock(&s->mu);
+                        return s;
+                    }
+                    usleep(100);
+                }
+                munmap(s, sizeof(MetaShmComm));
+                return NULL;
+            }
+            close(fd);
+        }
+        usleep(100);
+    }
+    return NULL;
+}
+
+static void shm_barrier(MetaShmComm *s, int nranks) {
+    if (!s || nranks <= 1) return;
+    pthread_mutex_lock(&s->mu);
+    uint64_t gen = s->barrier_gen;
+    s->barrier_arrived++;
+    if (s->barrier_arrived >= nranks) {
+        s->barrier_arrived = 0;
+        s->barrier_gen = gen + 1;
+        pthread_cond_broadcast(&s->cv);
+    } else {
+        while (s->barrier_gen == gen) {
+            pthread_cond_wait(&s->cv, &s->mu);
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
+static inline float bf16_to_f32(uint16_t v) {
+    uint32_t u = ((uint32_t)v) << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return (uint16_t)(u >> 16);
+}
+
+static void reduce_shm_slots(void *dst, const unsigned char *slots, size_t count, int nranks, int dt, int op) {
+    /* op: ncclSum=0, ncclProd=1, ncclMax=2, ncclMin=3, ncclAvg=4 */
+    size_t elem_sz = nccl_dtype_bytes(dt);
+    size_t stride = count * elem_sz;
+    if (dt == 4) { /* int64 */
+        int64_t *out = (int64_t *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            int64_t acc = ((const int64_t *)slots)[i];
+            for (int r = 1; r < nranks; ++r) {
+                int64_t v = ((const int64_t *)(slots + (size_t)r * stride))[i];
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= nranks;
+            out[i] = acc;
+        }
+    } else if (dt == 2) { /* int32 */
+        int32_t *out = (int32_t *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            int32_t acc = ((const int32_t *)slots)[i];
+            for (int r = 1; r < nranks; ++r) {
+                int32_t v = ((const int32_t *)(slots + (size_t)r * stride))[i];
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= nranks;
+            out[i] = acc;
+        }
+    } else if (dt == 7) { /* float32 */
+        float *out = (float *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            float acc = ((const float *)slots)[i];
+            for (int r = 1; r < nranks; ++r) {
+                float v = ((const float *)(slots + (size_t)r * stride))[i];
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= (float)nranks;
+            out[i] = acc;
+        }
+    } else if (dt == 8) { /* float64 */
+        double *out = (double *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            double acc = ((const double *)slots)[i];
+            for (int r = 1; r < nranks; ++r) {
+                double v = ((const double *)(slots + (size_t)r * stride))[i];
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= (double)nranks;
+            out[i] = acc;
+        }
+    } else if (dt == 9) { /* bfloat16 */
+        uint16_t *out = (uint16_t *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            float acc = bf16_to_f32(((const uint16_t *)slots)[i]);
+            for (int r = 1; r < nranks; ++r) {
+                float v = bf16_to_f32(((const uint16_t *)(slots + (size_t)r * stride))[i]);
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= (float)nranks;
+            out[i] = f32_to_bf16(acc);
+        }
+    } else if (dt == 1) { /* uint8 */
+        uint8_t *out = (uint8_t *)dst;
+        for (size_t i = 0; i < count; ++i) {
+            unsigned int acc = slots[i];
+            for (int r = 1; r < nranks; ++r) {
+                unsigned int v = slots[(size_t)r * stride + i];
+                if (op == 0 || op == 4) acc += v;
+                else if (op == 1) acc *= v;
+                else if (op == 2) { if (v > acc) acc = v; }
+                else if (op == 3) { if (v < acc) acc = v; }
+            }
+            if (op == 4 && nranks > 0) acc /= (unsigned int)nranks;
+            out[i] = (uint8_t)acc;
+        }
+    } else {
+        memcpy(dst, slots, stride);
+    }
 }
 
 static void record_nccl_op(ncclComm_t comm, size_t count, int dt, int is_allreduce) {
@@ -1449,61 +1781,262 @@ static void record_nccl_op(ncclComm_t comm, size_t count, int dt, int is_allredu
     pthread_mutex_unlock(&g_state_mu);
 }
 
-ncclResult_t ncclGetVersion(int *version) { if (version) *version = 22304; return 0; }
+ncclResult_t ncclGetVersion(int *version) { record_api_call("ncclGetVersion"); if (version) *version = 22304; return 0; }
 const char *ncclGetErrorString(ncclResult_t r) { return r == 0 ? "ncclSuccess" : "ncclError"; }
 const char *ncclGetLastError(ncclComm_t comm) { (void)comm; return ""; }
-ncclResult_t ncclGetUniqueId(void *uniqueId) { if (uniqueId) memset(uniqueId, 0x42, 128); return 0; }
-ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, char commId[128], int rank) {
-    (void)commId;
+ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId) {
+    record_api_call("ncclGetUniqueId");
+    ensure_init();
+    if (uniqueId) {
+        memset(uniqueId, 0, sizeof(*uniqueId));
+        uint64_t seq = __atomic_add_fetch(&g_nccl_uid_seq, 1, __ATOMIC_RELAXED);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        snprintf(uniqueId->internal, sizeof(uniqueId->internal), "/mops_n_%d_%llu_%lx",
+                 (int)getpid(), (unsigned long long)seq, (unsigned long)(ts.tv_nsec & 0xFFFFF));
+    }
+    return 0;
+}
+ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank) {
+    record_api_call("ncclCommInitRank");
+    ensure_init();
     MetaNcclComm *c = (MetaNcclComm *)calloc(1, sizeof(MetaNcclComm));
-    if (c) { c->nranks = nranks > 0 ? nranks : 1; c->rank = rank; }
+    if (c) {
+        c->nranks = nranks > 0 ? nranks : 1;
+        c->rank = rank;
+        if (commId.internal[0] == '/') {
+            snprintf(c->shm_name, sizeof(c->shm_name), "%s", commId.internal);
+            c->shm = attach_shm_comm(c->shm_name, c->nranks);
+        }
+    }
     if (comm) *comm = c;
     return 0;
 }
-ncclResult_t ncclCommInitRankConfig(ncclComm_t *comm, int nranks, char commId[128], int rank, void *cfg) {
+ncclResult_t ncclCommInitRankConfig(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank, void *cfg) {
+    record_api_call("ncclCommInitRankConfig");
     (void)cfg;
     return ncclCommInitRank(comm, nranks, commId, rank);
 }
+ncclResult_t ncclCommInitRankScalable(ncclComm_t *comm, int nranks, int myrank, int nId, ncclUniqueId *commIds, void *cfg) {
+    record_api_call("ncclCommInitRankScalable");
+    (void)cfg;
+    ncclUniqueId id;
+    memset(&id, 0, sizeof(id));
+    if (nId > 0 && commIds) id = commIds[0];
+    return ncclCommInitRank(comm, nranks, id, myrank);
+}
 ncclResult_t ncclCommInitAll(ncclComm_t *comms, int ndev, const int *devlist) {
+    record_api_call("ncclCommInitAll");
     (void)devlist;
+    ncclUniqueId dummy;
+    memset(&dummy, 0, sizeof(dummy));
     for (int i = 0; i < ndev; ++i) {
-        char dummy[128] = {0};
         ncclCommInitRank(&comms[i], ndev, dummy, i);
     }
     return 0;
 }
+ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t *newcomm, void *cfg) {
+    record_api_call("ncclCommSplit");
+    (void)key; (void)cfg;
+    if (color < 0) {
+        if (newcomm) *newcomm = NULL;
+        return 0;
+    }
+    ncclUniqueId child_id;
+    memset(&child_id, 0, sizeof(child_id));
+    if (comm && comm->shm_name[0] == '/') {
+        snprintf(child_id.internal, sizeof(child_id.internal), "%.60s_c%d", comm->shm_name, color);
+    }
+    return ncclCommInitRank(newcomm, comm ? comm->nranks : 1, child_id, comm ? comm->rank : 0);
+}
 ncclResult_t ncclCommCount(const ncclComm_t comm, int *count) { if (count) *count = comm ? comm->nranks : 1; return 0; }
 ncclResult_t ncclCommUserRank(const ncclComm_t comm, int *rank) { if (rank) *rank = comm ? comm->rank : 0; return 0; }
 ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t *err) { (void)comm; if (err) *err = 0; return 0; }
-ncclResult_t ncclCommDestroy(ncclComm_t comm) { free(comm); return 0; }
-ncclResult_t ncclCommFinalize(ncclComm_t comm) { (void)comm; return 0; }
-ncclResult_t ncclCommAbort(ncclComm_t comm) { free(comm); return 0; }
-ncclResult_t ncclGroupStart(void) { return 0; }
-ncclResult_t ncclGroupEnd(void) { return 0; }
+ncclResult_t ncclCommDestroy(ncclComm_t comm) {
+    record_api_call("ncclCommDestroy");
+    if (comm) {
+        if (comm->shm) {
+            int last = 0;
+            pthread_mutex_lock(&comm->shm->mu);
+            comm->shm->active_refs--;
+            if (comm->shm->active_refs <= 0) last = 1;
+            pthread_mutex_unlock(&comm->shm->mu);
+            munmap(comm->shm, sizeof(MetaShmComm));
+            if (last && comm->shm_name[0] == '/') {
+                shm_unlink(comm->shm_name);
+            }
+        }
+        free(comm);
+    }
+    return 0;
+}
+ncclResult_t ncclCommFinalize(ncclComm_t comm) { record_api_call("ncclCommFinalize"); (void)comm; return 0; }
+ncclResult_t ncclCommAbort(ncclComm_t comm) { return ncclCommDestroy(comm); }
+ncclResult_t ncclCommRegister(const ncclComm_t comm, void *buff, size_t size, void **handle) {
+    (void)comm; (void)buff; (void)size;
+    if (handle) *handle = (void *)(uintptr_t)0x6001;
+    return 0;
+}
+ncclResult_t ncclCommDeregister(const ncclComm_t comm, void *handle) { (void)comm; (void)handle; return 0; }
+ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void *buff, size_t size, void **win, int flags) {
+    (void)comm; (void)buff; (void)size; (void)flags;
+    if (win) *win = (void *)(uintptr_t)0x6002;
+    return 0;
+}
+ncclResult_t ncclCommWindowDeregister(ncclComm_t comm, void *win) { (void)comm; (void)win; return 0; }
+ncclResult_t ncclCommShrink(ncclComm_t comm, int *excludeRanksList, int excludeRanksCount, ncclComm_t *newcomm, void *cfg, int shrinkFlags) {
+    (void)excludeRanksList; (void)excludeRanksCount; (void)cfg; (void)shrinkFlags;
+    return ncclCommSplit(comm, 0, 0, newcomm, NULL);
+}
+ncclResult_t ncclRedOpCreatePreMulSum(int *op, void *scalar, int dt, int residence, ncclComm_t comm) {
+    (void)scalar; (void)dt; (void)residence; (void)comm;
+    if (op) *op = 0; /* fallback to ncclSum */
+    return 0;
+}
+ncclResult_t ncclRedOpDestroy(int op, ncclComm_t comm) { (void)op; (void)comm; return 0; }
+static int is_small_readable(const void *p) {
+    if (!p) return 0;
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a = find_alloc_containing_locked(p);
+    int ok = (!a || !a->is_large);
+    pthread_mutex_unlock(&g_state_mu);
+    return ok;
+}
+
+static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, size_t bytes) {
+    if (!comm || !comm->shm || comm->nranks <= 1) return;
+    int me = comm->rank;
+    if (me < 0 || me >= META_NCCL_MAX_RANKS || peer < 0 || peer >= META_NCCL_MAX_RANKS) return;
+    MetaShmComm *s = comm->shm;
+    pthread_mutex_lock(&s->mu);
+    while (s->p2p_seq[peer][me] <= s->p2p_consumed[peer][me]) {
+        pthread_cond_wait(&s->cv, &s->mu);
+    }
+    size_t avail = s->p2p_bytes[peer][me];
+    size_t copy_n = bytes < avail ? bytes : avail;
+    if (copy_n > 0 && copy_n <= META_NCCL_P2P_SLOT_BYTES && recvbuff && is_small_readable(recvbuff)) {
+        memcpy(recvbuff, s->p2p_buf[peer][me], copy_n);
+    }
+    s->p2p_consumed[peer][me]++;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+ncclResult_t ncclGroupStart(void) {
+    record_api_call("ncclGroupStart");
+    t_nccl_group_depth++;
+    return 0;
+}
+ncclResult_t ncclGroupEnd(void) {
+    record_api_call("ncclGroupEnd");
+    if (t_nccl_group_depth > 0) t_nccl_group_depth--;
+    if (t_nccl_group_depth == 0 && t_num_pending_recvs > 0) {
+        int n = t_num_pending_recvs;
+        t_num_pending_recvs = 0;
+        for (int i = 0; i < n; ++i) {
+            complete_one_p2p_recv(
+                t_pending_recvs[i].comm,
+                t_pending_recvs[i].peer,
+                t_pending_recvs[i].recvbuff,
+                t_pending_recvs[i].bytes
+            );
+        }
+    }
+    return 0;
+}
+ncclResult_t ncclGroupSimulateEnd(void *simInfo) { (void)simInfo; return 0; }
 ncclResult_t ncclMemAlloc(void **ptr, size_t size) { return cudaMalloc(ptr, size); }
 ncclResult_t ncclMemFree(void *ptr) { return cudaFree(ptr); }
 
 ncclResult_t ncclAllReduce(const void *sendbuff, void *recvbuff, size_t count, int dt, int op, ncclComm_t comm, cudaStream_t stream) {
-    (void)op; (void)stream;
-    if (sendbuff && recvbuff && sendbuff != recvbuff) smart_memcpy(recvbuff, sendbuff, count * nccl_dtype_bytes(dt), 3);
+    record_api_call("ncclAllReduce");
+    (void)stream;
+    size_t bytes = count * nccl_dtype_bytes(dt);
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            memcpy(comm->shm->data + (size_t)comm->rank * bytes, sendbuff, bytes);
+            shm_barrier(comm->shm, comm->nranks);
+            reduce_shm_slots(recvbuff, comm->shm->data, count, comm->nranks, dt, op);
+            shm_barrier(comm->shm, comm->nranks);
+        } else {
+            shm_barrier(comm->shm, comm->nranks);
+        }
+    } else if (sendbuff && recvbuff && sendbuff != recvbuff) {
+        smart_memcpy(recvbuff, sendbuff, bytes, 3);
+    }
     record_nccl_op(comm, count, dt, 1);
     return 0;
 }
 ncclResult_t ncclAllGather(const void *sendbuff, void *recvbuff, size_t sendcount, int dt, ncclComm_t comm, cudaStream_t stream) {
-    (void)sendbuff; (void)recvbuff; (void)stream;
+    record_api_call("ncclAllGather");
+    (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
+    size_t send_bytes = sendcount * nccl_dtype_bytes(dt);
+    size_t total_bytes = send_bytes * (size_t)nr;
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (total_bytes > 0 && total_bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            memcpy(comm->shm->data + (size_t)comm->rank * send_bytes, sendbuff, send_bytes);
+            shm_barrier(comm->shm, comm->nranks);
+            memcpy(recvbuff, comm->shm->data, total_bytes);
+            shm_barrier(comm->shm, comm->nranks);
+        } else {
+            shm_barrier(comm->shm, comm->nranks);
+        }
+    } else if (sendbuff && recvbuff && send_bytes > 0 && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+        memcpy(recvbuff, sendbuff, send_bytes);
+    }
     record_nccl_op(comm, sendcount * (size_t)nr, dt, 0);
     return 0;
 }
 ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recvcount, int dt, int op, ncclComm_t comm, cudaStream_t stream) {
-    (void)sendbuff; (void)recvbuff; (void)op; (void)stream;
+    record_api_call("ncclReduceScatter");
+    (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
+    size_t recv_bytes = recvcount * nccl_dtype_bytes(dt);
+    size_t total_bytes = recv_bytes * (size_t)nr;
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (total_bytes > 0 && total_bytes * (size_t)nr <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            /* Copy each rank's full sendbuff and reduce only this rank's slice */
+            memcpy(comm->shm->data + (size_t)comm->rank * total_bytes, sendbuff, total_bytes);
+            shm_barrier(comm->shm, comm->nranks);
+            unsigned char *tmp = (unsigned char *)malloc(recv_bytes * (size_t)nr);
+            if (tmp) {
+                for (int r = 0; r < nr; ++r) {
+                    memcpy(tmp + (size_t)r * recv_bytes,
+                           comm->shm->data + (size_t)r * total_bytes + (size_t)comm->rank * recv_bytes,
+                           recv_bytes);
+                }
+                reduce_shm_slots(recvbuff, tmp, recvcount, nr, dt, op);
+                free(tmp);
+            }
+            shm_barrier(comm->shm, comm->nranks);
+        } else {
+            shm_barrier(comm->shm, comm->nranks);
+        }
+    } else if (sendbuff && recvbuff && sendbuff != recvbuff) {
+        smart_memcpy(recvbuff, sendbuff, recv_bytes, 3);
+    }
     record_nccl_op(comm, recvcount * (size_t)nr, dt, 0);
     return 0;
 }
 ncclResult_t ncclBroadcast(const void *sendbuff, void *recvbuff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream) {
-    (void)root; (void)stream;
-    if (sendbuff && recvbuff && sendbuff != recvbuff) smart_memcpy(recvbuff, sendbuff, count * nccl_dtype_bytes(dt), 3);
+    record_api_call("ncclBroadcast");
+    (void)stream;
+    size_t bytes = count * nccl_dtype_bytes(dt);
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (bytes > 0 && bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(recvbuff)) {
+            if (comm->rank == root && sendbuff && is_small_readable(sendbuff)) {
+                memcpy(comm->shm->data, sendbuff, bytes);
+            }
+            shm_barrier(comm->shm, comm->nranks);
+            memcpy(recvbuff, comm->shm->data, bytes);
+            shm_barrier(comm->shm, comm->nranks);
+        } else {
+            shm_barrier(comm->shm, comm->nranks);
+        }
+    } else if (sendbuff && recvbuff && sendbuff != recvbuff) {
+        smart_memcpy(recvbuff, sendbuff, bytes, 3);
+    }
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
@@ -1511,25 +2044,176 @@ ncclResult_t ncclBcast(void *buff, size_t count, int dt, int root, ncclComm_t co
     return ncclBroadcast(buff, buff, count, dt, root, comm, stream);
 }
 ncclResult_t ncclReduce(const void *sendbuff, void *recvbuff, size_t count, int dt, int op, int root, ncclComm_t comm, cudaStream_t stream) {
-    (void)op; (void)root; (void)stream;
-    if (sendbuff && recvbuff && sendbuff != recvbuff) smart_memcpy(recvbuff, sendbuff, count * nccl_dtype_bytes(dt), 3);
+    record_api_call("ncclReduce");
+    (void)stream;
+    size_t bytes = count * nccl_dtype_bytes(dt);
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff)) {
+            memcpy(comm->shm->data + (size_t)comm->rank * bytes, sendbuff, bytes);
+            shm_barrier(comm->shm, comm->nranks);
+            if (comm->rank == root && recvbuff && is_small_readable(recvbuff)) {
+                reduce_shm_slots(recvbuff, comm->shm->data, count, comm->nranks, dt, op);
+            }
+            shm_barrier(comm->shm, comm->nranks);
+        } else {
+            shm_barrier(comm->shm, comm->nranks);
+        }
+    } else if (sendbuff && recvbuff && sendbuff != recvbuff) {
+        smart_memcpy(recvbuff, sendbuff, bytes, 3);
+    }
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
 ncclResult_t ncclAlltoAll(const void *sendbuff, void *recvbuff, size_t count, int dt, ncclComm_t comm, cudaStream_t stream) {
+    record_api_call("ncclAlltoAll");
     (void)sendbuff; (void)recvbuff; (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
+    if (comm && comm->shm && comm->nranks > 1) {
+        shm_barrier(comm->shm, comm->nranks);
+    }
     record_nccl_op(comm, count * (size_t)nr, dt, 0);
     return 0;
 }
 ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream) {
-    (void)sendbuff; (void)peer; (void)stream;
+    record_api_call("ncclSend");
+    (void)stream;
+    size_t bytes = count * nccl_dtype_bytes(dt);
+    if (comm && comm->shm && comm->nranks > 1) {
+        int me = comm->rank;
+        if (me >= 0 && me < META_NCCL_MAX_RANKS && peer >= 0 && peer < META_NCCL_MAX_RANKS) {
+            MetaShmComm *s = comm->shm;
+            pthread_mutex_lock(&s->mu);
+            /* Wait if previous message in this directed channel hasn't been consumed yet */
+            while (s->p2p_seq[me][peer] > s->p2p_consumed[me][peer]) {
+                pthread_cond_wait(&s->cv, &s->mu);
+            }
+            if (bytes > 0 && bytes <= META_NCCL_P2P_SLOT_BYTES && sendbuff && is_small_readable(sendbuff)) {
+                memcpy(s->p2p_buf[me][peer], sendbuff, bytes);
+                s->p2p_bytes[me][peer] = bytes;
+            } else {
+                s->p2p_bytes[me][peer] = 0;
+            }
+            s->p2p_seq[me][peer]++;
+            pthread_cond_broadcast(&s->cv);
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
 ncclResult_t ncclRecv(void *recvbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream) {
-    (void)recvbuff; (void)peer; (void)stream;
+    record_api_call("ncclRecv");
+    (void)stream;
+    size_t bytes = count * nccl_dtype_bytes(dt);
+    if (comm && comm->shm && comm->nranks > 1) {
+        if (t_nccl_group_depth > 0 && t_num_pending_recvs < MAX_PENDING_RECVS) {
+            t_pending_recvs[t_num_pending_recvs].comm = comm;
+            t_pending_recvs[t_num_pending_recvs].peer = peer;
+            t_pending_recvs[t_num_pending_recvs].recvbuff = recvbuff;
+            t_pending_recvs[t_num_pending_recvs].bytes = bytes;
+            t_num_pending_recvs++;
+        } else {
+            complete_one_p2p_recv(comm, peer, recvbuff, bytes);
+        }
+    }
     record_nccl_op(comm, count, dt, 0);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * cuDNN 9 Backend Interception (libcudnn.so.9) for PyTorch Hopper SDPA
+ * -------------------------------------------------------------------------- */
+
+typedef int cudnnStatus_t;
+typedef struct MetaCudnnDesc {
+    int desc_type;
+    int64_t dims[8];
+    int num_dims;
+} MetaCudnnDesc;
+
+size_t cudnnGetVersion(void) { record_api_call("cudnnGetVersion"); return 91701; }
+size_t cudnnGetCudartVersion(void) { return 12090; }
+const char *cudnnGetErrorString(cudnnStatus_t s) { return s == 0 ? "CUDNN_STATUS_SUCCESS" : "CUDNN_STATUS_ERROR"; }
+void cudnnGetLastErrorString(char *message, size_t max_size) {
+    if (message && max_size > 0) snprintf(message, max_size, "CUDNN_STATUS_SUCCESS");
+}
+cudnnStatus_t cudnnCreate(void **handle) { record_api_call("cudnnCreate"); if (handle) *handle = calloc(1, 16); return 0; }
+cudnnStatus_t cudnnDestroy(void *handle) { record_api_call("cudnnDestroy"); free(handle); return 0; }
+cudnnStatus_t cudnnSetStream(void *handle, cudaStream_t stream) {
+    if (handle) *(cudaStream_t *)handle = stream;
+    return 0;
+}
+cudnnStatus_t cudnnGetStream(void *handle, cudaStream_t *stream) {
+    if (stream) *stream = handle ? *(cudaStream_t *)handle : NULL;
+    return 0;
+}
+
+cudnnStatus_t cudnnBackendCreateDescriptor(int descType, void **desc) {
+    record_api_call("cudnnBackendCreateDescriptor");
+    MetaCudnnDesc *d = (MetaCudnnDesc *)calloc(1, sizeof(MetaCudnnDesc));
+    if (d) d->desc_type = descType;
+    if (desc) *desc = d;
+    return 0;
+}
+cudnnStatus_t cudnnBackendDestroyDescriptor(void *desc) {
+    record_api_call("cudnnBackendDestroyDescriptor");
+    free(desc);
+    return 0;
+}
+cudnnStatus_t cudnnBackendSetAttribute(void *desc, int attrName, int attrType, int64_t elemCount, const void *arrayOfElements) {
+    (void)attrType;
+    MetaCudnnDesc *d = (MetaCudnnDesc *)desc;
+    if (d && attrName == 902 && arrayOfElements && elemCount > 0 && elemCount <= 8) {
+        /* CUDNN_ATTR_TENSOR_DIMENSIONS = 902 */
+        d->num_dims = (int)elemCount;
+        memcpy(d->dims, arrayOfElements, (size_t)elemCount * sizeof(int64_t));
+    }
+    return 0;
+}
+cudnnStatus_t cudnnBackendFinalize(void *desc) {
+    record_api_call("cudnnBackendFinalize");
+    (void)desc;
+    return 0;
+}
+cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, int64_t requestedElementCount, int64_t *elementCount, void *arrayOfElements) {
+    (void)desc;
+    if (g_trace) {
+        fprintf(stderr, "[metaops_cuda] cudnnBackendGetAttribute attrName=%d attrType=%d req=%lld array=%p\n",
+                attrName, attrType, (long long)requestedElementCount, arrayOfElements);
+    }
+    /* CUDNN_TYPE_BACKEND_DESCRIPTOR = 15 */
+    /* CUDNN_ATTR_ENGINEHEUR_RESULTS=202, CUDNN_ATTR_ENGINECFG_ENGINE=300, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE=402,
+       CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT=802, CUDNN_ATTR_ENGINE_GLOBAL_INDEX=1301 */
+    if (attrName == 202 || attrName == 300) {
+        if (elementCount) *elementCount = 1;
+        if (requestedElementCount > 0 && arrayOfElements && attrType == 15) {
+            void **arr = (void **)arrayOfElements;
+            if (!arr[0]) arr[0] = calloc(1, sizeof(MetaCudnnDesc));
+        }
+        return 0;
+    }
+    if (attrName == 802) {
+        if (elementCount) *elementCount = 1;
+        if (requestedElementCount > 0 && arrayOfElements) *(int64_t *)arrayOfElements = 1;
+        return 0;
+    }
+    if (attrName == 402 || attrName == 1301) {
+        if (elementCount) *elementCount = 1;
+        if (requestedElementCount > 0 && arrayOfElements) *(int64_t *)arrayOfElements = 0;
+        return 0;
+    }
+    if (attrName == 304) { /* CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED (INT32) */
+        if (elementCount) *elementCount = 1;
+        if (requestedElementCount > 0 && arrayOfElements) *(int32_t *)arrayOfElements = 0;
+        return 0;
+    }
+    if (elementCount) *elementCount = 0;
+    return 0;
+}
+cudnnStatus_t cudnnBackendExecute(void *handle, void *executionPlan, void *variantPack) {
+    record_api_call("cudnnBackendExecute");
+    (void)handle; (void)executionPlan; (void)variantPack;
+    record_kernel_launch(25.0);
     return 0;
 }
 
@@ -1662,8 +2346,9 @@ ssize_t cuFileRead(void *fh, void *bufPtr_base, size_t size, off_t file_offset, 
  * NVML minimal stubs (libnvidia-ml.so.1)
  * -------------------------------------------------------------------------- */
 
-int nvmlInit_v2(void) { ensure_init(); return 0; }
-int nvmlInit(void) { ensure_init(); return 0; }
+int nvmlInit_v2(void) { record_api_call("nvmlInit_v2"); ensure_init(); return 0; }
+int nvmlInit(void) { record_api_call("nvmlInit"); ensure_init(); return 0; }
+int nvmlInitWithFlags(unsigned int flags) { record_api_call("nvmlInitWithFlags"); (void)flags; ensure_init(); return 0; }
 int nvmlShutdown(void) { return 0; }
 int nvmlDeviceGetCount_v2(unsigned int *c) { ensure_init(); if (c) *c = (unsigned int)g_num_gpus; return 0; }
 int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) { if (dev) *dev = (void *)(uintptr_t)(0x3000 + idx); return 0; }
@@ -1679,6 +2364,35 @@ int nvmlDeviceGetMemoryInfo(void *dev, void *mem) {
     }
     return 0;
 }
+int nvmlDeviceGetIndex(void *dev, unsigned int *index) {
+    if (index) *index = (unsigned int)((uintptr_t)dev & 0xFFU);
+    return 0;
+}
+int nvmlDeviceSetCpuAffinity(void *dev) { (void)dev; return 0; }
+int nvmlDeviceGetCpuAffinity(void *dev, unsigned int cpuSetSize, unsigned long *cpuSet) {
+    (void)dev;
+    if (cpuSet && cpuSetSize > 0) {
+        memset(cpuSet, 0, cpuSetSize * sizeof(unsigned long));
+        cpuSet[0] = 0xFFUL;
+    }
+    return 0;
+}
+int nvmlDeviceGetUUID(void *dev, char *uuid, unsigned int len) {
+    unsigned int idx = (unsigned int)((uintptr_t)dev & 0xFFU);
+    if (uuid && len > 0) snprintf(uuid, len, "GPU-00000000-0000-0000-0000-0000000000%02x", idx);
+    return 0;
+}
+int nvmlDeviceGetPciInfo_v3(void *dev, void *pci) {
+    unsigned int idx = (unsigned int)((uintptr_t)dev & 0xFFU);
+    if (pci) {
+        memset(pci, 0, 128);
+        snprintf((char *)pci, 32, "0000:%02x:00.0", idx);
+    }
+    return 0;
+}
+int nvmlDeviceGetHandleByUUID(const char *uuid, void **dev) { (void)uuid; if (dev) *dev = (void *)(uintptr_t)0x3000; return 0; }
+int nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, void **dev) { (void)pciBusId; if (dev) *dev = (void *)(uintptr_t)0x3000; return 0; }
+const char *nvmlErrorString(int r) { return r == 0 ? "Success" : "NVML Error"; }
 
 /* --------------------------------------------------------------------------
  * Dynamic-loader interception: redirect dlopen("libcuda.so.1" / "libnvidia-ml.so.1"
@@ -1717,6 +2431,7 @@ static int should_redirect_dlopen(const char *filename) {
     if (strncmp(base, "libnvidia-ml.so", 15) == 0) return 1;
     if (strncmp(base, "libcufile.so", 12) == 0) return 1;
     if (strncmp(base, "libnccl.so", 10) == 0) return 1;
+    if (strncmp(base, "libcudnn", 8) == 0) return 1;
     return 0;
 }
 

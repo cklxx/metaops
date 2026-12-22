@@ -59,6 +59,11 @@ libcufile.so.0 {
         cuFile*;
 };
 
+libcudnn.so.9 {
+    global:
+        cudnn*;
+};
+
 GLIBC_2.2.5 {
 };
 
