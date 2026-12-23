@@ -812,7 +812,7 @@ def compare_cuda_traces(
     ref: CudaTraceProfile,
     cand: CudaTraceProfile,
     *,
-    max_runtime_events: int = 5000,
+    max_runtime_events: int = 50000,
 ) -> dict[str, Any]:
     """Compare two `CudaTraceProfile` objects on the single true CPU-side CUDA Runtime API timeline.
 
