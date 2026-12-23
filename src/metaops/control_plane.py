@@ -238,7 +238,12 @@ _DATA_DEPENDENT_SHAPE_OPS = frozenset({"nonzero", "masked_select", "bincount"})
 
 
 def _has_bool_tensor_index(base_name: str, args: tuple[Any, ...]) -> bool:
-    if base_name not in {"index", "index_put", "index_put_"} or len(args) < 2:
+    """Only `aten::index` with a boolean mask has a data-dependent output shape.
+
+    `index_put` / `index_put_` preserve `self.shape` and can execute PyTorch's
+    native CUDA kernel dispatch 1-to-1 before host-RAM materialization.
+    """
+    if base_name != "index" or len(args) < 2:
         return False
     idx_arg = args[1]
     if isinstance(idx_arg, (list, tuple)):
@@ -281,6 +286,11 @@ def _tensor_nbytes(x: torch.Tensor) -> int:
 
 class SmallControlPlaneMode(TorchDispatchMode):
     """Run tiny CUDA control-plane ops on CPU so small RAM-backed CUDA buffers hold real values."""
+
+    @classmethod
+    def ignore_compile_internals(cls) -> bool:
+        """Allow `torch.compile` / TorchInductor to compile and launch fused Triton kernels normally."""
+        return True
 
     def __init__(self, max_bytes: int = _DEFAULT_MAX_BYTES) -> None:
         super().__init__()

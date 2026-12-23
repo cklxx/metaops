@@ -230,3 +230,97 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
     assert rep["transfer_volume_comparison"]["score_0_100"] == 100.0
     assert "vram_peak_mib" not in rep["transfer_volume_comparison"]["components"]
     assert "vram_peak_mib" in rep["transfer_volume_comparison"]["details"]
+
+
+def test_parse_nsys_sqlite_zero_gpu_nvtx(tmp_path: Path) -> None:
+    db = tmp_path / "zero_gpu_nvtx.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, eventType INTEGER, text TEXT, textId INTEGER, globalTid INTEGER)"
+    )
+    gtid = 42 << 24
+    events = [
+        (1000, 1050, 59, "metaops_cuda"),
+        (2000, 2100, 59, "cudaMalloc"),
+        (3000, 3100, 59, "cudaLaunchKernel"),
+        (4000, 4100, 59, "cublasLtMatmul"),
+        (5000, 5100, 59, "cudnnBackendExecute"),
+        (6000, 6100, 59, "cudaMemcpyAsync"),
+        (7000, 7200, 59, "cudaStreamSynchronize"),
+        (8000, 8100, 59, "ncclAllReduce"),
+        (9000, 9200, 59, "cudaDeviceSynchronize"),
+    ]
+    for st, en, et, txt in events:
+        conn.execute("INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, ?, NULL, ?)", (st, en, et, txt, gtid))
+    conn.commit()
+    conn.close()
+
+    prof = parse_nsys_sqlite(db, rank_index=0)
+    assert prof.source == "nsys_nvtx_zero_gpu"
+    assert [e[1] for e in prof.ordered_events] == [
+        "cudaMalloc",
+        "cudaLaunchKernel",
+        "cudaMemcpyAsync",
+        "cudaStreamSynchronize",
+        "cudaDeviceSynchronize",
+    ]
+    assert [e[1] for e in prof.workload_events] == [
+        "cublasLtMatmul",
+        "cudnnBackendExecute",
+        "ncclAllReduce",
+        "cudaDeviceSynchronize",
+    ]
+
+
+def test_parse_nsys_sqlite_filters_cudnn9_internals(tmp_path: Path) -> None:
+    db = tmp_path / "real_cudnn9.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INTEGER, end INTEGER, nameId INTEGER, correlationId INTEGER, globalTid INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER, shortName INTEGER, demangledName INTEGER, correlationId INTEGER, globalPid INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET (correlationId INTEGER, bytes INTEGER, value INTEGER, globalPid INTEGER)"
+    )
+    strings = {
+        1: "cudaMalloc_v3020",
+        2: "cudaLaunchKernel_v7000",
+        3: "cudaFree_v3020",
+        4: "cudaMemsetAsync_v3020",
+        5: "cuLaunchKernelEx",
+        6: "vectorized_elementwise_kernel",
+        7: "cudnn_generated_fort_native_sdpa_sm90_flash_fprop_kernel0_0",
+    }
+    for sid, val in strings.items():
+        conn.execute("INSERT INTO StringIds VALUES (?, ?)", (sid, val))
+
+    gtid = 100 << 24
+    # PyTorch alloc + launch, then cuDNN v9 internal init + kernel, then PyTorch launch
+    rt_rows = [
+        (1000, 1050, 1, 10, gtid),  # PyTorch cudaMalloc (keep)
+        (2000, 2050, 2, 11, gtid),  # PyTorch cudaLaunchKernel (keep)
+        (3000, 3050, 3, 12, gtid),  # cuDNN internal cudaFree (strip)
+        (3100, 3150, 1, 13, gtid),  # cuDNN internal cudaMalloc (strip)
+        (3200, 3250, 4, 14, gtid),  # cuDNN internal cudaMemsetAsync 4B (strip)
+        (3300, 3350, 5, 15, gtid),  # cuDNN internal cuLaunchKernelEx (strip)
+        (4000, 4050, 2, 16, gtid),  # PyTorch cudaLaunchKernel (keep)
+    ]
+    conn.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, ?, ?)", rt_rows)
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (2010, 2040, 6, 6, 11, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (3310, 3340, 7, 7, 15, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (4010, 4040, 6, 6, 16, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (14, 4, 0, ?)", (gtid,))
+    conn.commit()
+    conn.close()
+
+    prof = parse_nsys_sqlite(db, rank_index=0)
+    assert [e[1] for e in prof.ordered_events] == [
+        "cudaMalloc",
+        "cudaLaunchKernel",
+        "cudaLaunchKernel",
+    ]
+    assert prof.cudnn_ops == 1

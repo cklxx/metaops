@@ -35,6 +35,20 @@
 #include <stddef.h>
 #include <unistd.h>
 
+/* Optional header-only NVIDIA NVTX v3 support for Zero-GPU `nsys profile -t nvtx` timelines */
+#if defined(__has_include)
+#  if __has_include(<nvtx3/nvToolsExt.h>)
+#    include <nvtx3/nvToolsExt.h>
+#    define METAOPS_HAVE_NVTX3 1
+#  elif __has_include("/usr/local/cuda/include/nvtx3/nvToolsExt.h")
+#    include "/usr/local/cuda/include/nvtx3/nvToolsExt.h"
+#    define METAOPS_HAVE_NVTX3 1
+#  endif
+#endif
+#ifndef METAOPS_HAVE_NVTX3
+#  define METAOPS_HAVE_NVTX3 0
+#endif
+
 /* --------------------------------------------------------------------------
  * Configuration & Hardware Profile
  * -------------------------------------------------------------------------- */
@@ -148,6 +162,66 @@ static size_t g_api_trace_len = 0;
 static int g_api_trace_enabled = 0;
 static double g_init_t0_us = 0.0;
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_nvtx_enabled = 0;
+#if METAOPS_HAVE_NVTX3
+static nvtxDomainHandle_t g_nvtx_domain = NULL;
+#endif
+
+static inline int is_nvtx_traced_api(const char *name) {
+    return (strcmp(name, "cudaMalloc") == 0 ||
+            strcmp(name, "cudaFree") == 0 ||
+            strcmp(name, "cudaMemcpy") == 0 ||
+            strcmp(name, "cudaMemcpyAsync") == 0 ||
+            strcmp(name, "cudaMemset") == 0 ||
+            strcmp(name, "cudaMemsetAsync") == 0 ||
+            strcmp(name, "cudaLaunchKernel") == 0 ||
+            strcmp(name, "cudaLaunchKernelExC") == 0 ||
+            strcmp(name, "cuLaunchKernelEx") == 0 ||
+            strcmp(name, "cudaStreamSynchronize") == 0 ||
+            strcmp(name, "cudaDeviceSynchronize") == 0 ||
+            strcmp(name, "cudaEventRecord") == 0 ||
+            strcmp(name, "cudaStreamWaitEvent") == 0 ||
+            strcmp(name, "cublasLtMatmul") == 0 ||
+            strcmp(name, "cudnnBackendExecute") == 0 ||
+            strcmp(name, "ncclAllReduce") == 0 ||
+            strcmp(name, "ncclAllGather") == 0 ||
+            strcmp(name, "ncclBroadcast") == 0 ||
+            strcmp(name, "ncclReduceScatter") == 0 ||
+            strcmp(name, "ncclReduce") == 0 ||
+            strcmp(name, "ncclSend") == 0 ||
+            strcmp(name, "ncclRecv") == 0);
+}
+
+static inline uint32_t nvtx_color_for_api(const char *name) {
+    if (strncmp(name, "cudaLaunch", 10) == 0 || strncmp(name, "cuLaunch", 8) == 0) return 0xFF3B82F6U; /* blue */
+    if (strncmp(name, "cudaMemcpy", 10) == 0) return 0xFF10B981U; /* green */
+    if (strncmp(name, "cudaMemset", 10) == 0) return 0xFF06B6D4U; /* cyan */
+    if (strcmp(name, "cudaStreamSynchronize") == 0 || strcmp(name, "cudaDeviceSynchronize") == 0) return 0xFFEF4444U; /* red */
+    if (strcmp(name, "cudaEventRecord") == 0 || strcmp(name, "cudaStreamWaitEvent") == 0) return 0xFFF59E0BU; /* amber */
+    if (strncmp(name, "cudaMalloc", 10) == 0 || strcmp(name, "cudaFree") == 0) return 0xFF6366F1U; /* indigo */
+    if (strncmp(name, "cublas", 6) == 0) return 0xFF8B5CF6U; /* purple */
+    if (strncmp(name, "cudnn", 5) == 0) return 0xFFEC4899U; /* pink */
+    if (strncmp(name, "nccl", 4) == 0) return 0xFF14B8A6U; /* teal */
+    return 0xFF64748BU;
+}
+
+static inline void nvtx_mark_api(const char *name) {
+#if METAOPS_HAVE_NVTX3
+    if (!g_nvtx_enabled || !g_nvtx_domain || !name || !is_nvtx_traced_api(name)) return;
+    nvtxEventAttributes_t attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.version = NVTX_VERSION;
+    attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+    attr.colorType = NVTX_COLOR_ARGB;
+    attr.color = nvtx_color_for_api(name);
+    attr.messageType = NVTX_MESSAGE_TYPE_ASCII;
+    attr.message.ascii = name;
+    nvtxDomainRangePushEx(g_nvtx_domain, &attr);
+    nvtxDomainRangePop(g_nvtx_domain);
+#else
+    (void)name;
+#endif
+}
 
 static inline int is_noisy_getter_api(const char *name) {
     /* Filter high-frequency stateless queries so the ordered timeline mirrors nsys GPU ops */
@@ -160,6 +234,7 @@ static inline int is_noisy_getter_api(const char *name) {
 
 static void record_api_call(const char *name) {
     if (!name) return;
+    nvtx_mark_api(name);
     pthread_mutex_lock(&g_api_mu);
     if (g_api_trace_enabled && g_api_trace && g_api_trace_len < API_TRACE_MAX && !is_noisy_getter_api(name)) {
         double now = now_monotonic_us();
@@ -279,6 +354,14 @@ static void init_interposer(void) {
     if (trace_tpl && trace_tpl[0] != '\0') {
         g_api_trace = (ApiTraceEntry *)calloc(API_TRACE_MAX, sizeof(ApiTraceEntry));
         if (g_api_trace) g_api_trace_enabled = 1;
+    }
+    const char *nvtx_env = getenv("METAOPS_CUDA_NVTX");
+    const char *in_nsys = getenv("IS_PROCESS_PROFILED_BY_NSYS");
+    if ((nvtx_env && atoi(nvtx_env) != 0) || (in_nsys && atoi(in_nsys) != 0 && (!nvtx_env || atoi(nvtx_env) != 0))) {
+#if METAOPS_HAVE_NVTX3
+        g_nvtx_domain = nvtxDomainCreateA("metaops_cuda");
+        if (g_nvtx_domain) g_nvtx_enabled = 1;
+#endif
     }
 
     g_ring_buf = (unsigned char *)calloc(1, g_ring_bytes > 0 ? g_ring_bytes : 4096);
@@ -1261,18 +1344,65 @@ CUresult cuPointerGetAttribute(void *data, int attribute, CUdeviceptr ptr) {
     if (data) *(int *)data = 2; /* CU_MEMORYTYPE_DEVICE */
     return 0;
 }
+CUresult cuModuleLoad(void **module, const char *fname) {
+    (void)fname;
+    if (module) *module = malloc(8);
+    return 0;
+}
 CUresult cuModuleLoadData(void **module, const void *image) { (void)image; if (module) *module = malloc(8); return 0; }
 CUresult cuModuleLoadDataEx(void **module, const void *image, unsigned int n, void *opts, void **vals) { (void)n; (void)opts; (void)vals; return cuModuleLoadData(module, image); }
-CUresult cuModuleGetFunction(void **hfunc, void *hmod, const char *name) { (void)hmod; (void)name; if (hfunc) *hfunc = malloc(8); return 0; }
+CUresult cuModuleUnload(void *hmod) { free(hmod); return 0; }
+CUresult cuModuleGetFunction(void **hfunc, void *hmod, const char *name) {
+    (void)hmod;
+    void *fn = calloc(1, 8);
+    if (fn && name) register_kernel_name(fn, name);
+    if (hfunc) *hfunc = fn;
+    return 0;
+}
+CUresult cuFuncGetAttribute(int *pi, int attrib, void *hfunc) {
+    (void)hfunc;
+    if (!pi) return 1;
+    switch (attrib) {
+        case 0: *pi = 1024; break;   /* CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK */
+        case 1: *pi = 0; break;      /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES */
+        case 2: *pi = 0; break;      /* CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES */
+        case 3: *pi = 0; break;      /* CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES */
+        case 4: *pi = 32; break;     /* CU_FUNC_ATTRIBUTE_NUM_REGS */
+        case 5: *pi = g_hw.major * 10 + g_hw.minor; break; /* PTX_VERSION */
+        case 6: *pi = g_hw.major * 10 + g_hw.minor; break; /* BINARY_VERSION */
+        case 8: *pi = 232448; break; /* MAX_DYNAMIC_SHARED_SIZE_BYTES */
+        default: *pi = 0; break;
+    }
+    return 0;
+}
+CUresult cuFuncSetAttribute(void *hfunc, int attrib, int value) { (void)hfunc; (void)attrib; (void)value; return 0; }
+CUresult cuFuncSetCacheConfig(void *hfunc, int config) { (void)hfunc; (void)config; return 0; }
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, void *func, int blockSize, size_t dynSMem) {
+    (void)func; (void)blockSize; (void)dynSMem;
+    if (numBlocks) *numBlocks = 4;
+    return 0;
+}
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, void *func, int blockSize, size_t dynSMem, unsigned int flags) {
+    (void)func; (void)blockSize; (void)dynSMem; (void)flags;
+    if (numBlocks) *numBlocks = 4;
+    return 0;
+}
 CUresult cuLaunchKernel(void *f, unsigned int gx, unsigned int gy, unsigned int gz,
                         unsigned int bx, unsigned int by, unsigned int bz,
                         unsigned int shared, void *stream, void **params, void **extra) {
-    (void)f; (void)shared; (void)stream; (void)params; (void)extra;
+    (void)extra;
+    dim3 g = {gx, gy, gz}, b = {bx, by, bz};
+    return cudaLaunchKernel(f, g, b, params, shared, stream);
+}
+CUresult cuLaunchCooperativeKernel(void *f, unsigned int gx, unsigned int gy, unsigned int gz,
+                                   unsigned int bx, unsigned int by, unsigned int bz,
+                                   unsigned int shared, void *stream, void **params) {
     dim3 g = {gx, gy, gz}, b = {bx, by, bz};
     return cudaLaunchKernel(f, g, b, params, shared, stream);
 }
 CUresult cuLaunchKernelEx(const void *config, void *f, void **params, void **extra) {
     (void)config; (void)f; (void)params; (void)extra;
+    record_api_call("cuLaunchKernelEx");
     record_kernel_launch(6.0);
     return 0;
 }
@@ -1353,10 +1483,18 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuMemGetAllocationGranularity") == 0) return (void *)cuMemGetAllocationGranularity;
     if (strncmp(sym, "cuMemGetAddressRange", 20) == 0) return (void *)cuMemGetAddressRange_v2;
     if (strcmp(sym, "cuPointerGetAttribute") == 0) return (void *)cuPointerGetAttribute;
+    if (strcmp(sym, "cuModuleLoad") == 0) return (void *)cuModuleLoad;
     if (strcmp(sym, "cuModuleLoadData") == 0) return (void *)cuModuleLoadData;
     if (strcmp(sym, "cuModuleLoadDataEx") == 0) return (void *)cuModuleLoadDataEx;
+    if (strcmp(sym, "cuModuleUnload") == 0) return (void *)cuModuleUnload;
     if (strcmp(sym, "cuModuleGetFunction") == 0) return (void *)cuModuleGetFunction;
+    if (strcmp(sym, "cuFuncGetAttribute") == 0) return (void *)cuFuncGetAttribute;
+    if (strcmp(sym, "cuFuncSetAttribute") == 0) return (void *)cuFuncSetAttribute;
+    if (strcmp(sym, "cuFuncSetCacheConfig") == 0) return (void *)cuFuncSetCacheConfig;
+    if (strcmp(sym, "cuOccupancyMaxActiveBlocksPerMultiprocessor") == 0) return (void *)cuOccupancyMaxActiveBlocksPerMultiprocessor;
+    if (strcmp(sym, "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags") == 0) return (void *)cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags;
     if (strcmp(sym, "cuLaunchKernel") == 0) return (void *)cuLaunchKernel;
+    if (strcmp(sym, "cuLaunchCooperativeKernel") == 0) return (void *)cuLaunchCooperativeKernel;
     if (strcmp(sym, "cuLaunchKernelEx") == 0) return (void *)cuLaunchKernelEx;
     if (strcmp(sym, "cuTensorMapEncodeTiled") == 0) return (void *)cuTensorMapEncodeTiled;
     if (strcmp(sym, "cuTensorMapEncodeIm2col") == 0) return (void *)cuTensorMapEncodeIm2col;
@@ -1874,7 +2012,7 @@ ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId,
         c->nranks = nranks > 0 ? nranks : 1;
         c->rank = rank;
         if (commId.internal[0] == '/') {
-            snprintf(c->shm_name, sizeof(c->shm_name), "%s", commId.internal);
+            snprintf(c->shm_name, sizeof(c->shm_name), "%.95s", commId.internal);
             c->shm = attach_shm_comm(c->shm_name, c->nranks);
         }
     }

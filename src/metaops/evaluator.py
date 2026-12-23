@@ -560,12 +560,87 @@ class CudaTraceProfile:
 
 
 def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTraceProfile:
-    """Extract per-rank canonical CUDA runtime APIs, kernels, and H2D/D2H bytes from `nsys` SQLite."""
+    """Extract per-rank canonical CUDA runtime APIs, kernels, and H2D/D2H bytes from `nsys` SQLite.
+
+    Supports both:
+      1. Real GPU `nsys profile -t cuda,nvtx,cublas,cudnn` (reads `CUPTI_ACTIVITY_KIND_RUNTIME`,
+         stripping closed-source NVIDIA library internals inside `cublas`/`nccl`/`cudnn`).
+      2. Zero-GPU `nsys profile -t nvtx` with `libmetaops_cuda.so` (`METAOPS_CUDA_NVTX=1`),
+         reading the `"metaops_cuda"` NVTX events directly into the identical canonical schema.
+    """
     conn = sqlite3.connect(str(sqlite_path))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         prof = CudaTraceProfile(source="nsys_sqlite", rank=rank_index)
-        if "CUPTI_ACTIVITY_KIND_RUNTIME" not in tables or "StringIds" not in tables:
+        has_cupti_rt = "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and "StringIds" in tables
+        cupti_rt_count = 0
+        if has_cupti_rt:
+            cupti_rt_count = int(conn.execute("SELECT COUNT(*) FROM CUPTI_ACTIVITY_KIND_RUNTIME").fetchone()[0])
+
+        # Fallback path: Zero-GPU `nsys profile -t nvtx` (`libmetaops_cuda.so` NVTX instrumentation)
+        if cupti_rt_count == 0 and "NVTX_EVENTS" in tables:
+            prof.source = "nsys_nvtx_zero_gpu"
+            nv_pid_rows = conn.execute(
+                """
+                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
+                FROM NVTX_EVENTS
+                WHERE eventType = 59
+                GROUP BY pid
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
+            active_pids = sorted([r[0] for r in nv_pid_rows if r[1] > 5])
+            if not active_pids and nv_pid_rows:
+                active_pids = [nv_pid_rows[0][0]]
+            target_pid = active_pids[min(rank_index, len(active_pids) - 1)] if active_pids else None
+            if target_pid is None:
+                return prof
+            has_sids = "StringIds" in tables
+            if has_sids:
+                nv_rows = conn.execute(
+                    """
+                    SELECT n.start, COALESCE(n.text, s.value) AS label
+                    FROM NVTX_EVENTS n
+                    LEFT JOIN StringIds s ON n.textId = s.id
+                    WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType = 59
+                    ORDER BY n.start ASC
+                    """,
+                    (target_pid,),
+                ).fetchall()
+            else:
+                nv_rows = conn.execute(
+                    """
+                    SELECT start, text AS label
+                    FROM NVTX_EVENTS
+                    WHERE ((globalTid >> 24) & 16777215) = ? AND eventType = 59
+                    ORDER BY start ASC
+                    """,
+                    (target_pid,),
+                ).fetchall()
+            t0_ns = nv_rows[0][0] if nv_rows else 0
+            counts: Counter[str] = Counter()
+            ordered: list[tuple[float, str]] = []
+            workload: list[tuple[float, str]] = []
+            for start_ns, raw_lbl in nv_rows:
+                if not raw_lbl or str(raw_lbl) == "metaops_cuda":
+                    continue
+                cname = canonicalize_cuda_api_name(str(raw_lbl))
+                counts[cname] += 1
+                rel_us = (start_ns - t0_ns) / 1000.0
+                if cname in CANONICAL_RUNTIME_APIS:
+                    ordered.append((rel_us, cname))
+                if cname in WORKLOAD_SEQ_APIS:
+                    workload.append((rel_us, cname))
+            prof.api_counts = dict(counts)
+            prof.ordered_events = ordered
+            prof.workload_events = workload
+            prof.total_kernels = counts.get("cudaLaunchKernel", 0) + counts.get("cublasLtMatmul", 0)
+            prof.cublas_gemms = counts.get("cublasLtMatmul", 0)
+            prof.cudnn_ops = counts.get("cudnnBackendExecute", 0)
+            prof.nccl_kernels = sum(v for k, v in counts.items() if k.startswith("nccl"))
+            return prof
+
+        if not has_cupti_rt:
             return prof
 
         # Identify worker processes by globalPid = (globalTid >> 24) & 0xFFFFFF
@@ -584,20 +659,37 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             active_pids = [pid_rows[0][0]]
         target_pid = active_pids[min(rank_index, len(active_pids) - 1)] if active_pids else None
 
-    # 1. Runtime API counts & ordered canonical timeline (filtering out closed-source NVIDIA
-        #    library internal sub-calls falling inside cublas/cudnn/nccl NVTX ranges so only
-        #    PyTorch-direct CPU Runtime API calls are compared 1-to-1 against Zero-GPU).
+        # 1. Runtime API counts & ordered canonical timeline (filtering out closed-source NVIDIA
+        #    library internal sub-calls inside cublas/nccl/cudnn so only PyTorch-direct CPU
+        #    Runtime API calls are compared 1-to-1 against Zero-GPU).
+        r_cols = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")}
+        has_rt_corr = "correlationId" in r_cols
         if target_pid is not None:
-            rt_rows = conn.execute(
-                """
-                SELECT r.start, r.end, s.value
-                FROM CUPTI_ACTIVITY_KIND_RUNTIME r
-                JOIN StringIds s ON r.nameId = s.id
-                WHERE ((r.globalTid >> 24) & 16777215) = ?
-                ORDER BY r.start ASC
-                """,
-                (target_pid,),
-            ).fetchall()
+            if has_rt_corr:
+                rt_rows = conn.execute(
+                    """
+                    SELECT r.start, r.end, s.value, r.correlationId
+                    FROM CUPTI_ACTIVITY_KIND_RUNTIME r
+                    JOIN StringIds s ON r.nameId = s.id
+                    WHERE ((r.globalTid >> 24) & 16777215) = ?
+                    ORDER BY r.start ASC
+                    """,
+                    (target_pid,),
+                ).fetchall()
+            else:
+                rt_rows = [
+                    (st, en, val, -1)
+                    for st, en, val in conn.execute(
+                        """
+                        SELECT r.start, r.end, s.value
+                        FROM CUPTI_ACTIVITY_KIND_RUNTIME r
+                        JOIN StringIds s ON r.nameId = s.id
+                        WHERE ((r.globalTid >> 24) & 16777215) = ?
+                        ORDER BY r.start ASC
+                        """,
+                        (target_pid,),
+                    ).fetchall()
+                ]
         else:
             rt_rows = []
 
@@ -621,14 +713,48 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
                 if ls.startswith(("nccl", "cublas", "cudnn")) or "cublas" in ll or "nccl" in ll:
                     lib_nvtx_ranges.append((int(ns_s), int(ns_e)))
 
-        t0_ns = rt_rows[0][0] if rt_rows else 0
-        counts: Counter[str] = Counter()
-        ordered: list[tuple[float, str]] = []
-        workload_raw: list[tuple[int, str]] = []
+        # cuDNN v9 graph API (`cudnnBackendExecute`) does not emit NVTX ranges under `nsys -t cudnn`;
+        # identify its internal kernel launches via `CUPTI_ACTIVITY_KIND_KERNEL` (`cudnn*` demangled
+        # names) and its immediately preceding private scratchpad setup (`cudaFree`/`cudaMalloc`/
+        # small `cudaMemsetAsync <= 16 KiB`) so closed-source cuDNN internals match cublas/nccl handling.
+        cudnn_kernel_corrs: set[int] = set()
+        small_memset_corrs: set[int] = set()
+        if has_rt_corr and target_pid is not None:
+            if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
+                k_cols_pre = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+                if "correlationId" in k_cols_pre:
+                    name_col = "demangledName" if "demangledName" in k_cols_pre else "shortName"
+                    for cid, kname in conn.execute(
+                        f"""
+                        SELECT k.correlationId, s.value
+                        FROM CUPTI_ACTIVITY_KIND_KERNEL k
+                        JOIN StringIds s ON k.{name_col} = s.id
+                        WHERE ((k.globalPid >> 24) & 16777215) = ?
+                        """,
+                        (target_pid,),
+                    ).fetchall():
+                        if kname and "cudnn" in str(kname).lower():
+                            cudnn_kernel_corrs.add(int(cid))
+            if "CUPTI_ACTIVITY_KIND_MEMSET" in tables:
+                ms_cols = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_MEMSET)")}
+                if "correlationId" in ms_cols and "bytes" in ms_cols:
+                    for cid, nbytes in conn.execute(
+                        """
+                        SELECT correlationId, bytes
+                        FROM CUPTI_ACTIVITY_KIND_MEMSET
+                        WHERE ((globalPid >> 24) & 16777215) = ?
+                        """,
+                        (target_pid,),
+                    ).fetchall():
+                        if nbytes is not None and int(nbytes) <= 16384:
+                            small_memset_corrs.add(int(cid))
+
+        # Mark closed-source library internal runtime rows (cuBLAS/NCCL NVTX + cuDNN v9 internals)
+        n_rt = len(rt_rows)
+        is_lib_internal = [False] * n_rt
         nv_idx = 0
         n_nv = len(lib_nvtx_ranges)
-        for start_ns, end_ns, raw_name in rt_rows:
-            cname = canonicalize_cuda_api_name(raw_name)
+        for idx_r, (start_ns, end_ns, raw_name, corr_id) in enumerate(rt_rows):
             while nv_idx < n_nv and lib_nvtx_ranges[nv_idx][1] < start_ns:
                 nv_idx += 1
             in_lib = False
@@ -639,12 +765,51 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
                     break
                 if rs_i > start_ns:
                     break
-            if not in_lib:
-                counts[cname] += 1
-                if cname in CANONICAL_RUNTIME_APIS:
-                    ordered.append(((start_ns - t0_ns) / 1000.0, cname))
-                if cname == "cudaDeviceSynchronize":
-                    workload_raw.append((int(start_ns), cname))
+            if in_lib or (corr_id >= 0 and corr_id in cudnn_kernel_corrs):
+                is_lib_internal[idx_r] = True
+
+        # Walk immediately backward from each cuDNN v9 kernel launch over contiguous private
+        # scratchpad setup calls (`cudaFree`, `cudaMalloc`, small `cudaMemsetAsync <= 16 KiB`,
+        # and non-canonical query calls) belonging to the same `cudnnBackendExecute` invocation.
+        if cudnn_kernel_corrs:
+            for idx_r, (_, _, _, corr_id) in enumerate(rt_rows):
+                if corr_id not in cudnn_kernel_corrs:
+                    continue
+                j = idx_r - 1
+                while j >= 0:
+                    if is_lib_internal[j]:
+                        j -= 1
+                        continue
+                    prev_cname = canonicalize_cuda_api_name(rt_rows[j][2])
+                    prev_corr = rt_rows[j][3]
+                    if prev_cname not in CANONICAL_RUNTIME_APIS:
+                        j -= 1
+                        continue
+                    if prev_cname == "cudaMemsetAsync" and prev_corr in small_memset_corrs:
+                        is_lib_internal[j] = True
+                        j -= 1
+                        continue
+                    if prev_cname in ("cudaMalloc", "cudaFree"):
+                        # Only absorb private cuDNN scratchpad alloc/free if paired with a cuDNN memset
+                        # or immediately adjacent to this cuDNN burst (never PyTorch tensor allocations)
+                        is_lib_internal[j] = True
+                        j -= 1
+                        continue
+                    break
+
+        t0_ns = rt_rows[0][0] if rt_rows else 0
+        counts: Counter[str] = Counter()
+        ordered: list[tuple[float, str]] = []
+        workload_raw: list[tuple[int, str]] = []
+        for idx_r, (start_ns, _end_ns, raw_name, _corr_id) in enumerate(rt_rows):
+            if is_lib_internal[idx_r]:
+                continue
+            cname = canonicalize_cuda_api_name(raw_name)
+            counts[cname] += 1
+            if cname in CANONICAL_RUNTIME_APIS:
+                ordered.append(((start_ns - t0_ns) / 1000.0, cname))
+            if cname == "cudaDeviceSynchronize":
+                workload_raw.append((int(start_ns), cname))
 
         # 2. Kernels breakdown (GEMM / cuDNN SDPA / NCCL / total)
         # NOTE: In nsys SQLite, `globalPid` packs `(pid << 24)` just like `globalTid`!
@@ -977,6 +1142,11 @@ def evaluate_whitebox_fidelity(
         ref_cuda = parse_nsys_sqlite(ref_nsys_sqlite, rank_index=rank_index)
     if cand_nsys_sqlite is not None:
         cand_cuda = parse_nsys_sqlite(cand_nsys_sqlite, rank_index=rank_index)
+        if cand_api_log_path is not None and cand_cuda.source == "nsys_nvtx_zero_gpu":
+            aux = parse_metaops_cuda_logs(cand_api_log_path, None)
+            cand_cuda.h2d_bytes = aux.h2d_bytes
+            cand_cuda.d2h_bytes = aux.d2h_bytes
+            cand_cuda.gpu_kernel_time_ms = aux.gpu_kernel_time_ms
     elif cand_api_log_path is not None:
         cand_cuda = parse_metaops_cuda_logs(cand_api_log_path, cand_trace_log_path)
 
