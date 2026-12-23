@@ -216,16 +216,17 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
     assert rep["cuda_rp_expr_comparison"]["timeline"] == "direct_cuda_runtime_api"
     assert rep["cuda_rp_expr_comparison"]["rp_expr"]["score_0_100"] == 100.0
     assert rep["weights"] == {
+        "timing_order": 0.40,
         "transfer_volume": 0.30,
-        "timing_order": 0.30,
-        "cuda_rp_expr": 0.15,
-        "cw_sequence_edit": 0.15,
+        "cuda_rp_expr": 0.10,
+        "cw_sequence_edit": 0.10,
         "cw_stack_set": 0.10,
     }
     assert set(rep["sub_scores"].keys()) == set(rep["weights"].keys())
     assert rep["callwatch_set"]["score_0_100"] == 100.0
     assert rep["callwatch_sequence_edit"]["score_0_100"] == 100.0
     assert rep["timing_order_comparison"]["score_0_100"] == 100.0
+    assert rep["timing_order_comparison"]["sequence_time_alignment"]["segment_duration_score"] == 100.0
     assert rep["cuda_rp_expr_comparison"]["score_0_100"] == 100.0
     assert rep["transfer_volume_comparison"]["score_0_100"] == 100.0
     assert "vram_peak_mib" not in rep["transfer_volume_comparison"]["components"]
@@ -324,3 +325,19 @@ def test_parse_nsys_sqlite_filters_cudnn9_internals(tmp_path: Path) -> None:
         "cudaLaunchKernel",
     ]
     assert prof.cudnn_ops == 1
+
+
+def test_segment_duration_exposes_compute_mismatch_hidden_by_long_io() -> None:
+    from metaops.evaluator import _relative_time_alignment
+
+    # 160 aligned events: first 120 events = compute phase (ref 3.0s vs cand 0.5s -> 6x too fast!),
+    # last 40 events = checkpoint save phase (ref 100.0s vs cand 100.0s).
+    # Wall span ratio alone is 100.5/103.0 = 97.6%, hiding the 6x compute gap;
+    # K=8 segment duration ratio MUST expose the compute-phase gap!
+    ts_a = [i * 25_000.0 for i in range(120)] + [3_000_000.0 + i * 2_500_000.0 for i in range(40)]
+    ts_b = [i * 4_166.7 for i in range(120)] + [500_000.0 + i * 2_500_000.0 for i in range(40)]
+    matches = [(i, i) for i in range(160)]
+    res = _relative_time_alignment(ts_a, ts_b, matches)
+    assert res["wall_span_score"] > 97.0
+    assert res["segment_duration_score"] < 45.0
+    assert res["active_segments"] == 8

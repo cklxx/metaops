@@ -4,16 +4,17 @@ Compares a Reference run (Real GPU) against a Candidate run (either a 2nd Real G
 to establish the Real-vs-Real Self-Consistency Ceiling, or our Zero-GPU Blackbox Simulator)
 across five universal, zero-instrumentation whitebox dimensions:
 
-  Core Business Metrics (60%):
-    1. transfer_volume  (30%): Data transfer volume fidelity (Checkpoint disk bytes + D2H + H2D)
-    2. timing_order     (30%): Universal timing & pacing fidelity from `callwatch` timestamps
-                               (50% centered relative-timestamp MAE + 50% wall-clock span ratio)
+  Core Business Metrics (70%):
+    1. timing_order     (40%): Universal timing & pacing fidelity from `callwatch` timestamps
+                               (1/3 centered relative-timestamp MAE + 1/3 K-segment interval
+                               duration ratio + 1/3 end-to-end wall-clock span ratio)
+    2. transfer_volume  (30%): Data transfer volume fidelity (Checkpoint disk bytes + D2H + H2D)
 
-  Execution Path Metrics (40%):
-    3. cuda_rp_expr     (15%): Single-timeline PyTorch-direct CUDA Runtime API structural similarity
+  Execution Path Metrics (30%):
+    3. cuda_rp_expr     (10%): Single-timeline PyTorch-direct CUDA Runtime API structural similarity
                                via `lixinqi/rp_expr` (`1 - get_deduped_structural_diff(E_A, E_B)`),
                                filtering out closed-source NVIDIA library internals (`nccl`/`cublas`/`cudnn`)
-    4. cw_sequence_edit (15%): Python chronological call-stack sequence similarity via exact
+    4. cw_sequence_edit (10%): Python chronological call-stack sequence similarity via exact
                                Myers O((N+M)D) LCS edit distance (`2 * LCS / (|A| + |B|)`)
     5. cw_stack_set     (10%): Python call-stack weighted symmetric difference matching latest
                                `lixinqi/callwatch` (`StackInfo` with `stack2repeated_count`):
@@ -289,15 +290,30 @@ def _relative_time_alignment(
     ts_a: Sequence[float],
     ts_b: Sequence[float],
     matches: Sequence[tuple[int, int]],
+    *,
+    num_segments: int = 8,
+    min_segment_us: float = 20_000.0,
 ) -> dict[str, Any]:
-    """Compare normalized relative timestamps `[0, 1]` across all LCS-aligned call events.
+    """Compare global timing order, K-segment interval durations, and wall-clock span.
 
-    Computes both raw normalized MAE and cold-start-offset-adjusted MAE (removing a single
-    constant additive cold-start shift `median(rel_a - rel_b)` caused by one-time GPU JIT
-    compilation at step 0, while still strictly penalizing any real pacing or phase drift).
+    All three sub-metrics are 100% universal (derived purely from LCS-aligned `callwatch`
+    timestamps with zero manual phase tags):
+      1. `time_order_score`: `1 - MAE_centered` over normalized `[0, 1]` relative timestamps
+      2. `segment_duration_score`: mean `min(dt_a, dt_b) / max(dt_a, dt_b)` across `K=8`
+         equal-count segments (filtering micro-jitter segments `< 20 ms`), preventing long
+         checkpoint I/O from masking compute step-pacing or cold-start speed gaps
+      3. `wall_span_score`: end-to-end wall-clock span ratio `min(T_a, T_b) / max(T_a, T_b)`
     """
     if not matches or not ts_a or not ts_b:
-        return {"aligned_pairs": 0, "rel_time_mae": 1.0, "centered_time_mae": 1.0, "time_order_score": 0.0}
+        return {
+            "aligned_pairs": 0,
+            "rel_time_mae": 1.0,
+            "centered_time_mae": 1.0,
+            "time_order_score": 0.0,
+            "segment_duration_score": 0.0,
+            "wall_span_score": 0.0,
+            "segments": [],
+        }
     a0, a1 = min(ts_a), max(ts_a)
     b0, b1 = min(ts_b), max(ts_b)
     span_a = max(a1 - a0, 1e-6)
@@ -312,11 +328,45 @@ def _relative_time_alignment(
     centered_mae = sum(abs(d - med) for d in signed_diffs) / float(len(signed_diffs))
     score = max(0.0, 1.0 - centered_mae) * 100.0
     span_ratio = (min(span_a, span_b) / max(span_a, span_b)) * 100.0 if max(span_a, span_b) > 0 else 100.0
+
+    # K-segment interval duration ratio (prevents long I/O phases from masking compute pacing error)
+    n_m = len(matches)
+    k_seg = min(num_segments, max(1, n_m // 20))
+    seg_details: list[dict[str, Any]] = []
+    seg_ratios: list[float] = []
+    if n_m >= 2:
+        for s_idx in range(k_seg):
+            lo = (s_idx * (n_m - 1)) // k_seg
+            hi = ((s_idx + 1) * (n_m - 1)) // k_seg
+            if hi <= lo:
+                continue
+            ia0, ib0 = matches[lo]
+            ia1, ib1 = matches[hi]
+            dt_a = max(0.0, ts_a[ia1] - ts_a[ia0])
+            dt_b = max(0.0, ts_b[ib1] - ts_b[ib0])
+            mx = max(dt_a, dt_b)
+            if mx < min_segment_us:
+                continue
+            r_seg = (min(dt_a, dt_b) / mx) * 100.0
+            seg_ratios.append(r_seg)
+            seg_details.append(
+                {
+                    "seg": s_idx,
+                    "ref_s": round(dt_a / 1e6, 4),
+                    "cand_s": round(dt_b / 1e6, 4),
+                    "ratio_score": round(r_seg, 2),
+                }
+            )
+    seg_score = (sum(seg_ratios) / float(len(seg_ratios))) if seg_ratios else span_ratio
+
     return {
         "aligned_pairs": len(matches),
         "ref_span_s": round(span_a / 1e6, 4),
         "cand_span_s": round(span_b / 1e6, 4),
         "wall_span_score": round(span_ratio, 2),
+        "segment_duration_score": round(seg_score, 2),
+        "active_segments": len(seg_ratios),
+        "segments": seg_details,
         "rel_time_mae": round(raw_mae, 5),
         "centered_time_mae": round(centered_mae, 5),
         "cold_start_offset": round(med, 5),
@@ -1124,9 +1174,14 @@ def evaluate_whitebox_fidelity(
     cw_seq = {k: v for k, v in cw_seq_full.items() if k != "matches"}
 
     # Universal timing & pacing score (zero manual phase instrumentation):
-    # 50% relative call timeline alignment + 50% end-to-end wall-clock span ratio
+    # 1/3 global relative call timeline + 1/3 K-segment interval duration ratio + 1/3 wall-clock span ratio
     s_timing_order = round(
-        0.50 * cw_time_seq["time_order_score"] + 0.50 * cw_time_seq["wall_span_score"],
+        (
+            cw_time_seq["time_order_score"]
+            + cw_time_seq["segment_duration_score"]
+            + cw_time_seq["wall_span_score"]
+        )
+        / 3.0,
         2,
     )
 
@@ -1157,13 +1212,13 @@ def evaluate_whitebox_fidelity(
     transfer_vol = evaluate_transfer_volume(ref_summary, cand_summary, ref_cuda, cand_cuda)
 
     # Weighted Composite Whitebox Fidelity Score (0–100):
-    # Core business metrics (60%): transfer_volume (30%) + timing_order (30%)
-    # Execution path fidelity (40%): cuda_rp_expr (15%) + cw_sequence_edit (15%) + cw_stack_set (10%)
+    # Core business metrics (70%): timing_order (40%) + transfer_volume (30%)
+    # Execution path fidelity (30%): cuda_rp_expr (10%) + cw_sequence_edit (10%) + cw_stack_set (10%)
     weights = {
+        "timing_order": 0.40,
         "transfer_volume": 0.30,
-        "timing_order": 0.30,
-        "cuda_rp_expr": 0.15,
-        "cw_sequence_edit": 0.15,
+        "cuda_rp_expr": 0.10,
+        "cw_sequence_edit": 0.10,
         "cw_stack_set": 0.10,
     }
     sub_scores = {
