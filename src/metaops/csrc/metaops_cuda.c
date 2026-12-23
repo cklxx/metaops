@@ -731,8 +731,7 @@ cudaError_t cudaMemcpyToSymbol(const void *symbol, const void *src, size_t count
     return 0;
 }
 
-cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
-    record_api_call("cudaMemset");
+static cudaError_t cuda_memset_impl(void *devPtr, int value, size_t count) {
     if (!devPtr || count == 0) return 0;
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
@@ -745,10 +744,32 @@ cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
     return 0;
 }
 
+cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
+    record_api_call("cudaMemset");
+    return cuda_memset_impl(devPtr, value, count);
+}
+
 cudaError_t cudaMemsetAsync(void *devPtr, int value, size_t count, cudaStream_t stream) {
     record_api_call("cudaMemsetAsync");
     (void)stream;
-    return cudaMemset(devPtr, value, count);
+    return cuda_memset_impl(devPtr, value, count);
+}
+
+int metaops_cuda_is_host_accessible(const void *ptr, size_t nbytes) {
+    if (!ptr || nbytes == 0) return 0;
+    ensure_init();
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a = find_alloc_containing_locked(ptr);
+    int ok = 0;
+    if (a) {
+        uintptr_t base = (uintptr_t)a->ptr;
+        uintptr_t addr = (uintptr_t)ptr;
+        if (addr >= base && nbytes <= a->size && (addr - base) <= (a->size - nbytes)) {
+            ok = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    return ok;
 }
 
 cudaError_t cudaPointerGetAttributes(void *attributes, const void *ptr) {

@@ -18,6 +18,7 @@ Why this exists:
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
 from typing import Any
@@ -27,6 +28,118 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map
 
 _DEFAULT_MAX_BYTES = 65536  # 64 KiB control-plane threshold
+_DIRECT_VIEW_MAX_SPAN = 262144  # 256 KiB span cap for strided direct host views
+
+_host_check_fn: Any = None
+_host_check_initialized = False
+
+
+def _get_host_check_fn() -> Any:
+    global _host_check_fn, _host_check_initialized
+    if not _host_check_initialized:
+        _host_check_initialized = True
+        try:
+            proc_lib = ctypes.CDLL(None)
+            fn = getattr(proc_lib, "metaops_cuda_is_host_accessible", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _host_check_fn = fn
+        except Exception:
+            _host_check_fn = None
+    return _host_check_fn
+
+
+def _is_host_accessible(ptr: int, nbytes: int) -> bool:
+    if ptr == 0 or nbytes <= 0:
+        return False
+    fn = _get_host_check_fn()
+    if fn is None:
+        return False
+    return bool(fn(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes)))
+
+
+def _direct_cpu_view(cuda_t: torch.Tensor) -> torch.Tensor | None:
+    """Build a zero-copy writable CPU view directly over a RAM-backed `libmetaops_cuda.so` buffer.
+
+    Avoids calling `cudaMemcpyAsync` and `cudaStreamSynchronize` for small control-plane tensors
+    whose backing memory already lives in host RAM inside the same process.
+    """
+    if cuda_t.numel() == 0:
+        return torch.empty(cuda_t.shape, dtype=cuda_t.dtype, device="cpu")
+    elem_sz = cuda_t.element_size()
+    ptr = int(cuda_t.data_ptr())
+    if cuda_t.is_contiguous():
+        nbytes = int(cuda_t.numel() * elem_sz)
+        if not _is_host_accessible(ptr, nbytes):
+            return None
+        buf = (ctypes.c_uint8 * nbytes).from_address(ptr)
+        return torch.frombuffer(buf, dtype=torch.uint8).view(cuda_t.dtype).view(cuda_t.shape)
+
+    shape = cuda_t.shape
+    strides = cuda_t.stride()
+    min_off = 0
+    max_off = 0
+    for dim, st in zip(shape, strides):
+        delta = (dim - 1) * st
+        if delta < 0:
+            min_off += delta
+        else:
+            max_off += delta
+    span_bytes = (max_off - min_off + 1) * elem_sz
+    if span_bytes > _DIRECT_VIEW_MAX_SPAN:
+        return None
+    base_ptr = ptr + min_off * elem_sz
+    if not _is_host_accessible(base_ptr, span_bytes):
+        return None
+    buf = (ctypes.c_uint8 * span_bytes).from_address(base_ptr)
+    return torch.frombuffer(buf, dtype=torch.uint8).view(cuda_t.dtype).as_strided(shape, strides, -min_off)
+
+
+def _cuda_to_cpu_direct(cuda_t: torch.Tensor) -> torch.Tensor:
+    if cuda_t.numel() == 0:
+        return torch.empty(cuda_t.shape, dtype=cuda_t.dtype, device="cpu")
+    if cuda_t.is_contiguous():
+        nbytes = int(cuda_t.numel() * cuda_t.element_size())
+        ptr = int(cuda_t.data_ptr())
+        if _is_host_accessible(ptr, nbytes):
+            out = torch.empty(cuda_t.shape, dtype=cuda_t.dtype, device="cpu")
+            ctypes.memmove(out.data_ptr(), ptr, nbytes)
+            return out
+    view = _direct_cpu_view(cuda_t)
+    if view is not None:
+        return view.clone()
+    return cuda_t.detach().to("cpu")
+
+
+def _cpu_to_cuda_direct(cpu_t: torch.Tensor, target_dev: torch.device) -> torch.Tensor:
+    out = torch.empty(cpu_t.shape, dtype=cpu_t.dtype, device=target_dev)
+    if cpu_t.numel() == 0:
+        return out
+    src = cpu_t.detach().contiguous()
+    nbytes = int(src.numel() * src.element_size())
+    dst_ptr = int(out.data_ptr())
+    if _is_host_accessible(dst_ptr, nbytes):
+        ctypes.memmove(dst_ptr, src.data_ptr(), nbytes)
+        return out
+    return out.copy_(src)
+
+
+def _copy_cpu_into_cuda_direct(dst_cuda: torch.Tensor, src_cpu: torch.Tensor) -> None:
+    if dst_cuda.numel() == 0:
+        return
+    if dst_cuda.is_contiguous():
+        src = src_cpu.detach().to(dtype=dst_cuda.dtype).contiguous()
+        nbytes = int(dst_cuda.numel() * dst_cuda.element_size())
+        dst_ptr = int(dst_cuda.data_ptr())
+        if _is_host_accessible(dst_ptr, nbytes):
+            ctypes.memmove(dst_ptr, src.data_ptr(), nbytes)
+            return
+    view = _direct_cpu_view(dst_cuda)
+    if view is not None:
+        view.copy_(src_cpu.detach())
+        return
+    dst_cuda.detach().copy_(src_cpu)
 
 # Control-plane ATen op base names (everything else, especially GEMM/Attention/c10d/custom ops,
 # goes directly through native C++ -> libmetaops_cuda.so!)
@@ -36,9 +149,7 @@ _CONTROL_PLANE_OPS = frozenset(
         "linspace",
         "full",
         "fill_",
-        "zero_",
         "ones",
-        "zeros",
         "cat",
         "stack",
         "sum",
@@ -251,7 +362,7 @@ class SmallControlPlaneMode(TorchDispatchMode):
         try:
             def _to_cpu(obj: Any) -> Any:
                 if isinstance(obj, torch.Tensor) and obj.device.type == "cuda":
-                    return obj.detach().to("cpu")
+                    return _cuda_to_cpu_direct(obj.detach())
                 return obj
 
             cpu_args = tree_map(_to_cpu, args)
@@ -265,14 +376,14 @@ class SmallControlPlaneMode(TorchDispatchMode):
 
             if is_inplace and args and isinstance(args[0], torch.Tensor) and args[0].device.type == "cuda":
                 if isinstance(res_cpu, torch.Tensor):
-                    # Copy computed CPU bytes back into original RAM-backed CUDA tensor
-                    args[0].detach().copy_(res_cpu)
+                    # Write computed CPU bytes directly into original RAM-backed CUDA buffer (zero cudaMemcpyAsync)
+                    _copy_cpu_into_cuda_direct(args[0].detach(), res_cpu)
                 return args[0]
 
             def _to_cuda(obj: Any) -> Any:
                 if isinstance(obj, torch.Tensor) and obj.device.type == "cpu":
                     if _tensor_nbytes(obj) <= self.max_bytes:
-                        return obj.to(target_dev)
+                        return _cpu_to_cuda_direct(obj, target_dev)
                     return torch.empty(obj.shape, dtype=obj.dtype, device=target_dev)
                 return obj
 
