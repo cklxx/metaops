@@ -10,9 +10,9 @@ across five universal, zero-instrumentation whitebox dimensions:
                                (50% centered relative-timestamp MAE + 50% wall-clock span ratio)
 
   Execution Path Metrics (40%):
-    3. cuda_rp_expr     (15%): Bottom-layer `nsys` trace structural similarity via `lixinqi/rp_expr`
-                               averaged across 3 timelines: Compute stream, NCCL Comm stream,
-                               and full CUDA Runtime API stream
+    3. cuda_rp_expr     (15%): Single-timeline PyTorch-direct CUDA Runtime API structural similarity
+                               via `lixinqi/rp_expr` (`1 - get_deduped_structural_diff(E_A, E_B)`),
+                               filtering out closed-source NVIDIA library internals (`nccl`/`cublas`/`cudnn`)
     4. cw_sequence_edit (15%): Python chronological call-stack sequence similarity via exact
                                Myers O((N+M)D) LCS edit distance (`2 * LCS / (|A| + |B|)`)
     5. cw_stack_set     (10%): Python call-stack weighted symmetric difference matching latest
@@ -515,7 +515,7 @@ def canonicalize_cuda_api_name(raw_name: str) -> str:
         return "cudaMemsetAsync"
     if name == "cudaStreamSynchronize_ptsz":
         return "cudaStreamSynchronize"
-    if name == "cudaEventRecord_ptsz":
+    if name in ("cudaEventRecord_ptsz", "cudaEventRecordWithFlags", "cudaEventRecordWithFlags_ptsz"):
         return "cudaEventRecord"
     if name == "cudaStreamWaitEvent_ptsz":
         return "cudaStreamWaitEvent"
@@ -584,11 +584,13 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             active_pids = [pid_rows[0][0]]
         target_pid = active_pids[min(rank_index, len(active_pids) - 1)] if active_pids else None
 
-        # 1. Runtime API counts & ordered canonical timeline
+    # 1. Runtime API counts & ordered canonical timeline (filtering out closed-source NVIDIA
+        #    library internal sub-calls falling inside cublas/cudnn/nccl NVTX ranges so only
+        #    PyTorch-direct CPU Runtime API calls are compared 1-to-1 against Zero-GPU).
         if target_pid is not None:
             rt_rows = conn.execute(
                 """
-                SELECT r.start, s.value
+                SELECT r.start, r.end, s.value
                 FROM CUPTI_ACTIVITY_KIND_RUNTIME r
                 JOIN StringIds s ON r.nameId = s.id
                 WHERE ((r.globalTid >> 24) & 16777215) = ?
@@ -599,17 +601,50 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
         else:
             rt_rows = []
 
+        lib_nvtx_ranges: list[tuple[int, int]] = []
+        if "NVTX_EVENTS" in tables and target_pid is not None:
+            nv_span_rows = conn.execute(
+                """
+                SELECT n.start, n.end, COALESCE(n.text, s.value) AS label
+                FROM NVTX_EVENTS n
+                LEFT JOIN StringIds s ON n.textId = s.id
+                WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.end > n.start
+                ORDER BY n.start ASC
+                """,
+                (target_pid,),
+            ).fetchall()
+            for ns_s, ns_e, lbl in nv_span_rows:
+                if not lbl:
+                    continue
+                ls = str(lbl)
+                ll = ls.lower()
+                if ls.startswith(("nccl", "cublas", "cudnn")) or "cublas" in ll or "nccl" in ll:
+                    lib_nvtx_ranges.append((int(ns_s), int(ns_e)))
+
         t0_ns = rt_rows[0][0] if rt_rows else 0
         counts: Counter[str] = Counter()
         ordered: list[tuple[float, str]] = []
         workload_raw: list[tuple[int, str]] = []
-        for start_ns, raw_name in rt_rows:
+        nv_idx = 0
+        n_nv = len(lib_nvtx_ranges)
+        for start_ns, end_ns, raw_name in rt_rows:
             cname = canonicalize_cuda_api_name(raw_name)
-            counts[cname] += 1
-            if cname in CANONICAL_RUNTIME_APIS:
-                ordered.append(((start_ns - t0_ns) / 1000.0, cname))
-            if cname == "cudaDeviceSynchronize":
-                workload_raw.append((int(start_ns), cname))
+            while nv_idx < n_nv and lib_nvtx_ranges[nv_idx][1] < start_ns:
+                nv_idx += 1
+            in_lib = False
+            for k_idx in range(nv_idx, min(nv_idx + 8, n_nv)):
+                rs_i, re_i = lib_nvtx_ranges[k_idx]
+                if rs_i <= start_ns and end_ns <= re_i:
+                    in_lib = True
+                    break
+                if rs_i > start_ns:
+                    break
+            if not in_lib:
+                counts[cname] += 1
+                if cname in CANONICAL_RUNTIME_APIS:
+                    ordered.append(((start_ns - t0_ns) / 1000.0, cname))
+                if cname == "cudaDeviceSynchronize":
+                    workload_raw.append((int(start_ns), cname))
 
         # 2. Kernels breakdown (GEMM / cuDNN SDPA / NCCL / total)
         # NOTE: In nsys SQLite, `globalPid` packs `(pid << 24)` just like `globalTid`!
@@ -777,59 +812,44 @@ def compare_cuda_traces(
     ref: CudaTraceProfile,
     cand: CudaTraceProfile,
     *,
-    max_runtime_events: int = 3000,
+    max_runtime_events: int = 5000,
 ) -> dict[str, Any]:
-    """Compare two `CudaTraceProfile` objects via 3-timeline `lixinqi/rp_expr` structural distance.
+    """Compare two `CudaTraceProfile` objects on the single true CPU-side CUDA Runtime API timeline.
 
-    Because `rp_expr` compares a single ordered timeline while real GPUs emit multiple concurrent
-    streams plus low-level CUDA Runtime calls, we evaluate `1 - get_deduped_structural_diff`
-    independently on each active `nsys` timeline and take the equal average:
+    The Zero-GPU simulator has no hardware GPU compute/comm streams; the only real shared timeline
+    between Real GPU (`nsys` `CUPTI_ACTIVITY_KIND_RUNTIME`, excluding closed-source NVIDIA library
+    internals inside `nccl`/`cublas`/`cudnn`) and Zero-GPU (`libmetaops_cuda.so`) is the ordered
+    sequence of PyTorch-direct CUDA Runtime API calls:
 
-      1. `compute_stream` : high-level compute ops (`cublasLtMatmul`, `cudnnBackendExecute`)
-      2. `comm_stream`    : high-level NCCL collective & P2P ops (`nccl*`)
-      3. `runtime_stream` : full CUDA Runtime API sequence (`cudaLaunchKernel`, `cudaMemcpyAsync`,
-                            `cudaMalloc`, `cudaMemsetAsync`, `cudaStreamSynchronize`, `cudaEventRecord`,
-                            `cudaStreamWaitEvent`, etc.)
-
-        S = (1 / K) * sum_{k=1..K} (1 - get_deduped_structural_diff(E_{A,k}, E_{B,k})) * 100
+        S_runtime = (1 - get_deduped_structural_diff(E_A_direct_rt, E_B_direct_rt)) * 100
     """
-    ref_wseq = [name for _, name in ref.workload_events]
-    cand_wseq = [name for _, name in cand.workload_events]
-    ref_rseq = [name for _, name in ref.ordered_events][:max_runtime_events]
-    cand_rseq = [name for _, name in cand.ordered_events][:max_runtime_events]
-
-    compute_ops = {"cublasLtMatmul", "cudnnBackendExecute"}
-    comm_ops = {
-        "ncclAllGather",
-        "ncclBroadcast",
-        "ncclAllReduce",
-        "ncclReduceScatter",
-        "ncclReduce",
-        "ncclSend",
-        "ncclRecv",
+    core_rt = {
+        "cudaMalloc",
+        "cudaFree",
+        "cudaMemcpyAsync",
+        "cudaMemsetAsync",
+        "cudaLaunchKernel",
+        "cudaStreamSynchronize",
+        "cudaDeviceSynchronize",
+        "cudaEventRecord",
+        "cudaStreamWaitEvent",
     }
+    ref_rseq = [name for _, name in ref.ordered_events if name in core_rt][:max_runtime_events]
+    cand_rseq = [name for _, name in cand.ordered_events if name in core_rt][:max_runtime_events]
 
-    timelines: dict[str, dict[str, Any]] = {}
-    if ref_wseq or cand_wseq:
-        for tname, ops in (("compute_stream", compute_ops), ("comm_stream", comm_ops)):
-            ra = [x for x in ref_wseq if x in ops]
-            cb = [x for x in cand_wseq if x in ops]
-            if ra or cb:
-                timelines[tname] = rp_expr_structural_similarity(ra, cb)
-
-    if ref_rseq or cand_rseq:
-        timelines["runtime_stream"] = rp_expr_structural_similarity(ref_rseq, cand_rseq)
-
-    if timelines:
-        score = round(sum(t["score_0_100"] for t in timelines.values()) / float(len(timelines)), 2)
-    else:
-        score = 100.0
-
+    rp_res = rp_expr_structural_similarity(ref_rseq, cand_rseq)
+    api_diff = {
+        k: {"ref": ref.api_counts.get(k, 0), "cand": cand.api_counts.get(k, 0)}
+        for k in sorted(core_rt)
+        if ref.api_counts.get(k, 0) > 0 or cand.api_counts.get(k, 0) > 0
+    }
     return {
         "ref_profile": ref.to_summary_dict(),
         "cand_profile": cand.to_summary_dict(),
-        "timelines": timelines,
-        "score_0_100": score,
+        "timeline": "direct_cuda_runtime_api",
+        "rp_expr": rp_res,
+        "direct_api_counts": api_diff,
+        "score_0_100": rp_res["score_0_100"],
     }
 
 

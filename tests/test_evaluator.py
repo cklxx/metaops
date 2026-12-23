@@ -213,8 +213,8 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
         cand_trace_log_path=trace_log,
     )
     assert rep["composite_score_0_100"] == 100.0, rep
-    assert "compute_stream" in rep["cuda_rp_expr_comparison"]["timelines"]
-    assert "runtime_stream" in rep["cuda_rp_expr_comparison"]["timelines"]
+    assert rep["cuda_rp_expr_comparison"]["timeline"] == "direct_cuda_runtime_api"
+    assert rep["cuda_rp_expr_comparison"]["rp_expr"]["score_0_100"] == 100.0
     assert rep["weights"] == {
         "transfer_volume": 0.30,
         "timing_order": 0.30,
