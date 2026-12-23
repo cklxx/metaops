@@ -350,10 +350,24 @@ class SmallControlPlaneMode(TorchDispatchMode):
             # Also let pure H2D (CPU -> CUDA) without dtype change run natively
             if not cuda_tensors:
                 return func(*args, **kwargs)
+            # Same-dtype contiguous CUDA -> CUDA clone uses native cudaMemcpyAsync(D2D)
+            if len(args) >= 1 and isinstance(args[0], torch.Tensor) and args[0].device.type == "cuda":
+                src_t = args[0]
+                req_dtype = kwargs.get("dtype")
+                if (req_dtype is None or req_dtype == src_t.dtype) and src_t.is_contiguous():
+                    return func(*args, **kwargs)
 
-        # For pure H2D/D2H copy_ between CPU and CUDA, native cudaMemcpyAsync already works
+        # For H2D/D2H copy_ OR same-dtype contiguous D2D copy_, native cudaMemcpyAsync already copies real bytes
         if base_name == "copy_" and len(args) >= 2 and isinstance(args[0], torch.Tensor) and isinstance(args[1], torch.Tensor):
-            if args[0].device.type != args[1].device.type:
+            dst_t, src_t = args[0], args[1]
+            if dst_t.device.type != src_t.device.type:
+                return func(*args, **kwargs)
+            if (
+                dst_t.dtype == src_t.dtype
+                and dst_t.is_contiguous()
+                and src_t.is_contiguous()
+                and dst_t.shape == src_t.shape
+            ):
                 return func(*args, **kwargs)
 
         is_inplace = base_name.endswith("_") and not base_name.startswith("__")
