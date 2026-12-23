@@ -234,6 +234,35 @@ _INTEGER_OR_BOOL_DTYPES = frozenset(
     }
 )
 
+_DATA_DEPENDENT_SHAPE_OPS = frozenset({"nonzero", "masked_select", "bincount"})
+
+
+def _has_bool_tensor_index(base_name: str, args: tuple[Any, ...]) -> bool:
+    if base_name not in {"index", "index_put", "index_put_"} or len(args) < 2:
+        return False
+    idx_arg = args[1]
+    if isinstance(idx_arg, (list, tuple)):
+        return any(isinstance(t, torch.Tensor) and t.dtype == torch.bool for t in idx_arg)
+    return isinstance(idx_arg, torch.Tensor) and idx_arg.dtype == torch.bool
+
+
+def _materialize_into_native(native_out: Any, res_cpu: Any, max_bytes: int) -> bool:
+    """Copy exact CPU ground-truth values into PyTorch's native CUDA output buffers in-place."""
+    if isinstance(native_out, torch.Tensor) and isinstance(res_cpu, torch.Tensor):
+        if native_out.device.type != "cuda" or native_out.shape != res_cpu.shape:
+            return False
+        if _tensor_nbytes(native_out) <= max_bytes:
+            _copy_cpu_into_cuda_direct(native_out.detach(), res_cpu)
+        return True
+    if isinstance(native_out, (tuple, list)) and isinstance(res_cpu, (tuple, list)) and len(native_out) == len(res_cpu):
+        for n_item, c_item in zip(native_out, res_cpu):
+            if isinstance(n_item, torch.Tensor) and isinstance(c_item, torch.Tensor):
+                if not _materialize_into_native(n_item, c_item, max_bytes):
+                    return False
+        return True
+    return False
+
+
 _tls = threading.local()
 _installed_mode: SmallControlPlaneMode | None = None
 
@@ -371,6 +400,7 @@ class SmallControlPlaneMode(TorchDispatchMode):
                 return func(*args, **kwargs)
 
         is_inplace = base_name.endswith("_") and not base_name.startswith("__")
+        is_data_dep = (base_name in _DATA_DEPENDENT_SHAPE_OPS) or _has_bool_tensor_index(base_name, args)
 
         _tls.in_cp = True
         try:
@@ -379,6 +409,7 @@ class SmallControlPlaneMode(TorchDispatchMode):
                     return _cuda_to_cpu_direct(obj.detach())
                 return obj
 
+            # Snapshot small CUDA inputs directly from host-backed RAM before native dispatch
             cpu_args = tree_map(_to_cpu, args)
             cpu_kwargs = tree_map(_to_cpu, kwargs)
             if "device" in cpu_kwargs and cpu_kwargs["device"] is not None:
@@ -386,13 +417,26 @@ class SmallControlPlaneMode(TorchDispatchMode):
                 if (isinstance(d, torch.device) and d.type == "cuda") or (isinstance(d, str) and d.startswith("cuda")):
                     cpu_kwargs["device"] = torch.device("cpu")
 
+            # Run PyTorch's real native CUDA C++ implementation so real CUDACachingAllocator,
+            # cudaLaunchKernel, cudaMemsetAsync, and cudaMemcpyAsync paths execute 1-to-1!
+            native_out: Any = None
+            has_native = False
+            if not is_data_dep:
+                try:
+                    native_out = func(*args, **kwargs)
+                    has_native = True
+                except Exception:
+                    has_native = False
+
             res_cpu = func(*cpu_args, **cpu_kwargs)
 
             if is_inplace and args and isinstance(args[0], torch.Tensor) and args[0].device.type == "cuda":
                 if isinstance(res_cpu, torch.Tensor):
-                    # Write computed CPU bytes directly into original RAM-backed CUDA buffer (zero cudaMemcpyAsync)
                     _copy_cpu_into_cuda_direct(args[0].detach(), res_cpu)
-                return args[0]
+                return native_out if has_native else args[0]
+
+            if has_native and _materialize_into_native(native_out, res_cpu, self.max_bytes):
+                return native_out
 
             def _to_cuda(obj: Any) -> Any:
                 if isinstance(obj, torch.Tensor) and obj.device.type == "cpu":
