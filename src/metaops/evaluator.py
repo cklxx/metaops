@@ -10,12 +10,14 @@ across five universal, zero-instrumentation whitebox dimensions:
                                (50% centered relative-timestamp MAE + 50% wall-clock span ratio)
 
   Execution Path Metrics (40%):
-    3. cuda_rp_expr     (15%): Bottom-layer GPU trace structural similarity via `lixinqi/rp_expr`
-                               `1 - get_deduped_structural_diff(E_A, E_B)`
+    3. cuda_rp_expr     (15%): Bottom-layer `nsys` trace structural similarity via `lixinqi/rp_expr`
+                               averaged across 3 timelines: Compute stream, NCCL Comm stream,
+                               and full CUDA Runtime API stream
     4. cw_sequence_edit (15%): Python chronological call-stack sequence similarity via exact
                                Myers O((N+M)D) LCS edit distance (`2 * LCS / (|A| + |B|)`)
-    5. cw_stack_set     (10%): Python call-stack set coverage (`1 - Jaccard distance`, exact
-                               `lixinqi/callwatch` `get_stacks_diff_by_func_name` semantics)
+    5. cw_stack_set     (10%): Python call-stack weighted symmetric difference matching latest
+                               `lixinqi/callwatch` (`StackInfo` with `stack2repeated_count`):
+                               `1 - mean_{s in U}(|c_a(s) - c_b(s)| / (c_a(s) + c_b(s)))`
 """
 
 from __future__ import annotations
@@ -65,24 +67,73 @@ def extract_callwatch_sequence(
 def callwatch_jaccard_distance(
     seq_a: Sequence[tuple[str, ...]],
     seq_b: Sequence[tuple[str, ...]],
+    counts_a: Sequence[int] | None = None,
+    counts_b: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Exact `lixinqi/callwatch` `get_stacks_diff_by_func_name` set Jaccard distance."""
-    set_a = set(seq_a)
-    set_b = set(seq_b)
+    """Latest `lixinqi/callwatch` (`get_stacks_diff_by_func_name`) count-weighted stack distance.
+
+    Aggregates repeated hit counts per unique function-name tuple (`stack2repeated_count`).
+    For every stack `s` in `U = A | B`, its contribution is:
+        p(s) = |c_a(s) - c_b(s)| / (c_a(s) + c_b(s))
+    Exact match (same stack & count) -> 0; partial match (same stack, different count) -> (0, 1);
+    one-sided stack -> 1. Total distance is `fsum(p(s)) / |U|`.
+    """
+    ca: dict[tuple[str, ...], int] = {}
+    for idx, st in enumerate(seq_a):
+        c = int(counts_a[idx]) if counts_a is not None else 1
+        ca[st] = ca.get(st, 0) + max(1, c)
+
+    cb: dict[tuple[str, ...], int] = {}
+    for idx, st in enumerate(seq_b):
+        c = int(counts_b[idx]) if counts_b is not None else 1
+        cb[st] = cb.get(st, 0) + max(1, c)
+
+    set_a = set(ca)
+    set_b = set(cb)
     union = set_a | set_b
     inter = set_a & set_b
-    sym_diff = set_a ^ set_b
-    dist = 0.0 if not union else len(sym_diff) / float(len(union))
+
+    exact_matches = 0
+    partial_diffs: list[dict[str, Any]] = []
+    contributions: list[float] = []
+    for st in sorted(union):
+        va = ca.get(st, 0)
+        vb = cb.get(st, 0)
+        p = abs(va - vb) / float(va + vb)
+        contributions.append(p)
+        if va > 0 and vb > 0:
+            if va == vb:
+                exact_matches += 1
+            else:
+                partial_diffs.append(
+                    {
+                        "stack": "->".join(st[-3:]),
+                        "ref_count": va,
+                        "cand_count": vb,
+                        "contribution": round(p, 4),
+                    }
+                )
+
+    dist = 0.0 if not union else math.fsum(contributions) / float(len(union))
     sim = 1.0 - dist
+    raw_jaccard_dist = 0.0 if not union else len(set_a ^ set_b) / float(len(union))
+    partial_diffs.sort(key=lambda x: (-x["contribution"], x["stack"]))
     return {
         "ref_unique_stacks": len(set_a),
         "cand_unique_stacks": len(set_b),
+        "union_unique_stacks": len(union),
         "shared_unique_stacks": len(inter),
+        "exact_match_stacks": exact_matches,
+        "partial_match_stacks": len(partial_diffs),
         "only_ref_count": len(set_a - set_b),
         "only_cand_count": len(set_b - set_a),
-        "jaccard_distance": round(dist, 6),
+        "weighted_stack_distance": round(dist, 6),
+        "jaccard_distance": round(raw_jaccard_dist, 6),
         "jaccard_similarity": round(sim, 6),
         "score_0_100": round(sim * 100.0, 2),
+        "top_partial_diffs": partial_diffs[:10],
+        "sample_only_ref": ["->".join(st[-3:]) for st in sorted(set_a - set_b)[:5]],
+        "sample_only_cand": ["->".join(st[-3:]) for st in sorted(set_b - set_a)[:5]],
     }
 
 
@@ -562,26 +613,41 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
 
         # 2. Kernels breakdown (GEMM / cuDNN SDPA / NCCL / total)
         # NOTE: In nsys SQLite, `globalPid` packs `(pid << 24)` just like `globalTid`!
-        # Also collapse multi-kernel cuDNN SDPA backward bursts (same correlationId or back-to-back
-        # sub-kernels emitted by a single cudnnBackendExecute call) so 1 API op == 1 logical SDPA op.
+        # Join `k.correlationId = r.correlationId` when available so cuDNN SDPA events are placed
+        # on the SAME CPU launch clock (`r.start`) as NVTX `cublasLtMatmul` / `nccl*` events,
+        # avoiding fake ordering inversions when GPU execution lags behind CPU launch.
         if "CUPTI_ACTIVITY_KIND_KERNEL" in tables and target_pid is not None:
             k_cols = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
-            corr_expr = "k.correlationId" if "correlationId" in k_cols else "0"
-            k_rows = conn.execute(
-                f"""
-                SELECT k.start, k.end, s.value, {corr_expr}
-                FROM CUPTI_ACTIVITY_KIND_KERNEL k
-                JOIN StringIds s ON k.shortName = s.id
-                WHERE ((k.globalPid >> 24) & 16777215) = ?
-                ORDER BY k.start ASC
-                """,
-                (target_pid,),
-            ).fetchall()
+            r_cols = {r[1] for r in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")}
+            has_corr = "correlationId" in k_cols and "correlationId" in r_cols
+            if has_corr:
+                k_rows = conn.execute(
+                    """
+                    SELECT k.start, k.end, s.value, k.correlationId, COALESCE(r.start, k.start) AS launch_ts
+                    FROM CUPTI_ACTIVITY_KIND_KERNEL k
+                    JOIN StringIds s ON k.shortName = s.id
+                    LEFT JOIN CUPTI_ACTIVITY_KIND_RUNTIME r ON k.correlationId = r.correlationId
+                    WHERE ((k.globalPid >> 24) & 16777215) = ?
+                    ORDER BY launch_ts ASC, k.start ASC
+                    """,
+                    (target_pid,),
+                ).fetchall()
+            else:
+                k_rows = conn.execute(
+                    """
+                    SELECT k.start, k.end, s.value, 0, k.start AS launch_ts
+                    FROM CUPTI_ACTIVITY_KIND_KERNEL k
+                    JOIN StringIds s ON k.shortName = s.id
+                    WHERE ((k.globalPid >> 24) & 16777215) = ?
+                    ORDER BY k.start ASC
+                    """,
+                    (target_pid,),
+                ).fetchall()
             prof.total_kernels = len(k_rows)
             total_ns = 0
             last_cudnn_corr = -1
             last_cudnn_end_ns = -1
-            for s_ns, e_ns, kname, corr_id in k_rows:
+            for s_ns, e_ns, kname, corr_id, launch_ns in k_rows:
                 total_ns += max(0, e_ns - s_ns)
                 kl = kname.lower()
                 if "nccl" in kl:
@@ -598,7 +664,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
                     if not same_burst:
                         prof.cudnn_ops += 1
                         counts["cudnnBackendExecute"] += 1
-                        workload_raw.append((int(s_ns), "cudnnBackendExecute"))
+                        workload_raw.append((int(launch_ns), "cudnnBackendExecute"))
                 elif "gemm" in kl or "nvjet" in kl or "cutlass" in kl or "cublas" in kl:
                     prof.cublas_gemms += 1
                     last_cudnn_corr = -1
@@ -707,18 +773,30 @@ def parse_metaops_cuda_logs(
     )
 
 
-def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[str, Any]:
-    """Compare two `CudaTraceProfile` objects via per-timeline `lixinqi/rp_expr` structural distance.
+def compare_cuda_traces(
+    ref: CudaTraceProfile,
+    cand: CudaTraceProfile,
+    *,
+    max_runtime_events: int = 3000,
+) -> dict[str, Any]:
+    """Compare two `CudaTraceProfile` objects via 3-timeline `lixinqi/rp_expr` structural distance.
 
-    Because `rp_expr` compares a single ordered timeline while real GPUs execute Compute and NCCL
-    Comm streams asynchronously, we compute `1 - get_deduped_structural_diff` independently per
-    active timeline (Compute stream vs Comm stream) and merge by event count weight:
+    Because `rp_expr` compares a single ordered timeline while real GPUs emit multiple concurrent
+    streams plus low-level CUDA Runtime calls, we evaluate `1 - get_deduped_structural_diff`
+    independently on each active `nsys` timeline and take the equal average:
 
-        S = sum_k (N_k * S_k) / sum_k N_k,  S_k = (1 - get_deduped_structural_diff(E_{A,k}, E_{B,k})) * 100
+      1. `compute_stream` : high-level compute ops (`cublasLtMatmul`, `cudnnBackendExecute`)
+      2. `comm_stream`    : high-level NCCL collective & P2P ops (`nccl*`)
+      3. `runtime_stream` : full CUDA Runtime API sequence (`cudaLaunchKernel`, `cudaMemcpyAsync`,
+                            `cudaMalloc`, `cudaMemsetAsync`, `cudaStreamSynchronize`, `cudaEventRecord`,
+                            `cudaStreamWaitEvent`, etc.)
+
+        S = (1 / K) * sum_{k=1..K} (1 - get_deduped_structural_diff(E_{A,k}, E_{B,k})) * 100
     """
     ref_wseq = [name for _, name in ref.workload_events]
     cand_wseq = [name for _, name in cand.workload_events]
-    sequence_kind = "workload"
+    ref_rseq = [name for _, name in ref.ordered_events][:max_runtime_events]
+    cand_rseq = [name for _, name in cand.ordered_events][:max_runtime_events]
 
     compute_ops = {"cublasLtMatmul", "cudnnBackendExecute"}
     comm_ops = {
@@ -732,45 +810,25 @@ def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[s
     }
 
     timelines: dict[str, dict[str, Any]] = {}
-    weighted_sum = 0.0
-    total_events = 0
-
     if ref_wseq or cand_wseq:
         for tname, ops in (("compute_stream", compute_ops), ("comm_stream", comm_ops)):
             ra = [x for x in ref_wseq if x in ops]
             cb = [x for x in cand_wseq if x in ops]
             if ra or cb:
-                res = rp_expr_structural_similarity(ra, cb)
-                n_ev = len(ra) + len(cb)
-                timelines[tname] = res
-                weighted_sum += n_ev * res["score_0_100"]
-                total_events += n_ev
+                timelines[tname] = rp_expr_structural_similarity(ra, cb)
 
-    if total_events > 0:
-        score = round(weighted_sum / float(total_events), 2)
-        global_rp = rp_expr_structural_similarity(ref_wseq, cand_wseq)
+    if ref_rseq or cand_rseq:
+        timelines["runtime_stream"] = rp_expr_structural_similarity(ref_rseq, cand_rseq)
+
+    if timelines:
+        score = round(sum(t["score_0_100"] for t in timelines.values()) / float(len(timelines)), 2)
     else:
-        # Fallback to runtime RLE sequence when high-level workload events are absent
-        def _rle(events: Sequence[tuple[float, str]]) -> list[str]:
-            out: list[str] = []
-            for _, nm in events:
-                if not out or out[-1] != nm:
-                    out.append(nm)
-            return out
-
-        ref_rle = _rle(ref.ordered_events)
-        cand_rle = _rle(cand.ordered_events)
-        sequence_kind = "runtime_rle"
-        global_rp = rp_expr_structural_similarity(ref_rle, cand_rle)
-        timelines["runtime_rle"] = global_rp
-        score = global_rp["score_0_100"]
+        score = 100.0
 
     return {
         "ref_profile": ref.to_summary_dict(),
         "cand_profile": cand.to_summary_dict(),
-        "sequence_kind": sequence_kind,
         "timelines": timelines,
-        "global_rp_expr": global_rp,
         "score_0_100": score,
     }
 
@@ -871,11 +929,11 @@ def evaluate_whitebox_fidelity(
     rank_index: int = 0,
 ) -> dict[str, Any]:
     """Run the 5-dimension whitebox fidelity evaluation with core business metrics highlighted."""
-    # 1. Python callwatch stack-set + ordered sequence edit distance + universal timing
-    ref_seq, ref_ts, _ref_cnt = extract_callwatch_sequence(ref_cw_path)
-    cand_seq, cand_ts, _cand_cnt = extract_callwatch_sequence(cand_cw_path)
+    # 1. Python callwatch count-weighted stack diff + ordered sequence edit distance + universal timing
+    ref_seq, ref_ts, ref_cnt = extract_callwatch_sequence(ref_cw_path)
+    cand_seq, cand_ts, cand_cnt = extract_callwatch_sequence(cand_cw_path)
 
-    cw_set = callwatch_jaccard_distance(ref_seq, cand_seq)
+    cw_set = callwatch_jaccard_distance(ref_seq, cand_seq, counts_a=ref_cnt, counts_b=cand_cnt)
     cw_seq_full = sequence_edit_similarity(ref_seq, cand_seq)
     cw_time_seq = _relative_time_alignment(ref_ts, cand_ts, cw_seq_full["matches"])
     cw_seq = {k: v for k, v in cw_seq_full.items() if k != "matches"}

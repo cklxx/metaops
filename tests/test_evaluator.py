@@ -89,6 +89,18 @@ def test_myers_edit_distance_exact_and_jaccard() -> None:
     jac = callwatch_jaccard_distance(a, b)
     assert jac["shared_unique_stacks"] == 5
     assert abs(jac["jaccard_distance"] - (1.0 / 6.0)) < 1e-5
+    assert abs(jac["weighted_stack_distance"] - (1.0 / 6.0)) < 1e-5
+
+    # Latest lixinqi/callwatch count-weighted partial match: ref=10 vs cand=11 -> p=1/21
+    wc = callwatch_jaccard_distance(
+        [("main", "step"), ("main", "save")],
+        [("main", "step"), ("main", "save")],
+        counts_a=[10, 1],
+        counts_b=[11, 1],
+    )
+    assert wc["exact_match_stacks"] == 1
+    assert wc["partial_match_stacks"] == 1
+    assert abs(wc["weighted_stack_distance"] - ((1.0 / 21.0) / 2.0)) < 1e-5
 
 
 def test_rp_expr_structural_similarity() -> None:
@@ -183,19 +195,13 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     trace_log = tmp_path / "trace_rank_0.jsonl"
-    trace_log.write_text(
-        "\n".join(
-            [
-                json.dumps({"t_us": 1.0, "api": "cudaMalloc"}),
-                json.dumps({"t_us": 2.0, "api": "cudnnBackendExecute"}),
-                json.dumps({"t_us": 3.0, "api": "cudaMemcpyAsync"}),
-                json.dumps({"t_us": 4.0, "api": "cudaStreamSynchronize"}),
-                json.dumps({"t_us": 5.0, "api": "cudaLaunchKernel"}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    trace_lines = [
+        json.dumps({"t_us": 1.0, "api": "cudaMalloc"}),
+        json.dumps({"t_us": 2.0, "api": "cudnnBackendExecute"}),
+        json.dumps({"t_us": 3.0, "api": "cudaMemcpyAsync"}),
+        json.dumps({"t_us": 4.0, "api": "cudaStreamSynchronize"}),
+    ] + [json.dumps({"t_us": 10.0 + i, "api": "cudaLaunchKernel"}) for i in range(120)]
+    trace_log.write_text("\n".join(trace_lines) + "\n", encoding="utf-8")
 
     rep = evaluate_whitebox_fidelity(
         ref_cw_path=ref_cw,
@@ -207,6 +213,8 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
         cand_trace_log_path=trace_log,
     )
     assert rep["composite_score_0_100"] == 100.0, rep
+    assert "compute_stream" in rep["cuda_rp_expr_comparison"]["timelines"]
+    assert "runtime_stream" in rep["cuda_rp_expr_comparison"]["timelines"]
     assert rep["weights"] == {
         "transfer_volume": 0.30,
         "timing_order": 0.30,
