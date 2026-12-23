@@ -12,6 +12,7 @@ from metaops.evaluator import (
     evaluate_whitebox_fidelity,
     myers_edit_distance_and_matches,
     parse_nsys_sqlite,
+    rp_expr_structural_similarity,
     sequence_edit_similarity,
 )
 
@@ -88,6 +89,19 @@ def test_myers_edit_distance_exact_and_jaccard() -> None:
     jac = callwatch_jaccard_distance(a, b)
     assert jac["shared_unique_stacks"] == 5
     assert abs(jac["jaccard_distance"] - (1.0 / 6.0)) < 1e-5
+
+
+def test_rp_expr_structural_similarity() -> None:
+    same = rp_expr_structural_similarity(["GEMM", "SDPA", "AllReduce"] * 4, ["GEMM", "SDPA", "AllReduce"] * 4)
+    assert same["structural_diff"] == 0.0
+    assert same["score_0_100"] == 100.0
+
+    reordered = rp_expr_structural_similarity(["A", "B", "C"] * 5, ["A", "C", "B"] * 5)
+    assert 0.0 < reordered["structural_diff"] <= 1.0
+    assert reordered["score_0_100"] < 100.0
+
+    empty = rp_expr_structural_similarity([], [])
+    assert empty["score_0_100"] == 100.0
 
 
 def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
@@ -173,9 +187,10 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
         "\n".join(
             [
                 json.dumps({"t_us": 1.0, "api": "cudaMalloc"}),
-                json.dumps({"t_us": 2.0, "api": "cudaMemcpyAsync"}),
-                json.dumps({"t_us": 3.0, "api": "cudaStreamSynchronize"}),
-                json.dumps({"t_us": 4.0, "api": "cudaLaunchKernel"}),
+                json.dumps({"t_us": 2.0, "api": "cudnnBackendExecute"}),
+                json.dumps({"t_us": 3.0, "api": "cudaMemcpyAsync"}),
+                json.dumps({"t_us": 4.0, "api": "cudaStreamSynchronize"}),
+                json.dumps({"t_us": 5.0, "api": "cudaLaunchKernel"}),
             ]
         )
         + "\n",
@@ -191,7 +206,19 @@ def test_canonicalize_and_end_to_end_whitebox_evaluator(tmp_path: Path) -> None:
         cand_api_log_path=api_log,
         cand_trace_log_path=trace_log,
     )
-    assert rep["composite_score_0_100"] >= 99.5, rep
+    assert rep["composite_score_0_100"] == 100.0, rep
+    assert rep["weights"] == {
+        "transfer_volume": 0.30,
+        "timing_order": 0.30,
+        "cuda_rp_expr": 0.15,
+        "cw_sequence_edit": 0.15,
+        "cw_stack_set": 0.10,
+    }
+    assert set(rep["sub_scores"].keys()) == set(rep["weights"].keys())
     assert rep["callwatch_set"]["score_0_100"] == 100.0
     assert rep["callwatch_sequence_edit"]["score_0_100"] == 100.0
-    assert rep["storage_vram_comparison"]["score_0_100"] == 100.0
+    assert rep["timing_order_comparison"]["score_0_100"] == 100.0
+    assert rep["cuda_rp_expr_comparison"]["score_0_100"] == 100.0
+    assert rep["transfer_volume_comparison"]["score_0_100"] == 100.0
+    assert "vram_peak_mib" not in rep["transfer_volume_comparison"]["components"]
+    assert "vram_peak_mib" in rep["transfer_volume_comparison"]["details"]

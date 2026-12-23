@@ -1,19 +1,21 @@
 """Whitebox Fidelity Evaluator for Zero-GPU AI Storage & Compute Simulation.
 
-Compares a Reference run (Real GPU RL) against a Candidate run (either a 2nd Real GPU run
+Compares a Reference run (Real GPU) against a Candidate run (either a 2nd Real GPU run
 to establish the Real-vs-Real Self-Consistency Ceiling, or our Zero-GPU Blackbox Simulator)
-across five whitebox dimensions to produce a transparent 0–100 Composite Fidelity Score:
+across five universal, zero-instrumentation whitebox dimensions:
 
-  1. S_cw_set    (20%): Python call-stack set coverage (`1 - Jaccard distance`, exact
-                        `lixinqi/callwatch` `get_stacks_diff_by_func_name` semantics)
-  2. S_cw_seq    (25%): Python chronological call-stack sequence similarity via exact
-                        Myers O((N+M)D) edit distance (`1 - d_edit / max(|A|, |B|)`)
-  3. S_cw_time   (15%): Temporal alignment (relative-timestamp MAE along matched call
-                        sequence + storage I/O phase duration alignment)
-  4. S_cuda_nsys (20%): Bottom-layer CUDA/NCCL/cuBLAS/cuDNN API fidelity comparing Real GPU
-                        `nsys` SQLite traces vs Zero-GPU `libmetaops_cuda.so` API & timeline logs
-  5. S_io_mem    (20%): Storage payload & VRAM topology fidelity (`.distcp` shard byte exactness,
-                        D2H/H2D transfer volume alignment, and PyTorch peak virtual VRAM match)
+  Core Business Metrics (60%):
+    1. transfer_volume  (30%): Data transfer volume fidelity (Checkpoint disk bytes + D2H + H2D)
+    2. timing_order     (30%): Universal timing & pacing fidelity from `callwatch` timestamps
+                               (50% centered relative-timestamp MAE + 50% wall-clock span ratio)
+
+  Execution Path Metrics (40%):
+    3. cuda_rp_expr     (15%): Bottom-layer GPU trace structural similarity via `lixinqi/rp_expr`
+                               `1 - get_deduped_structural_diff(E_A, E_B)`
+    4. cw_sequence_edit (15%): Python chronological call-stack sequence similarity via exact
+                               Myers O((N+M)D) LCS edit distance (`2 * LCS / (|A| + |B|)`)
+    5. cw_stack_set     (10%): Python call-stack set coverage (`1 - Jaccard distance`, exact
+                               `lixinqi/callwatch` `get_stacks_diff_by_func_name` semantics)
 """
 
 from __future__ import annotations
@@ -258,15 +260,158 @@ def _relative_time_alignment(
     med = s_sorted[len(s_sorted) // 2]
     centered_mae = sum(abs(d - med) for d in signed_diffs) / float(len(signed_diffs))
     score = max(0.0, 1.0 - centered_mae) * 100.0
+    span_ratio = (min(span_a, span_b) / max(span_a, span_b)) * 100.0 if max(span_a, span_b) > 0 else 100.0
     return {
         "aligned_pairs": len(matches),
         "ref_span_s": round(span_a / 1e6, 4),
         "cand_span_s": round(span_b / 1e6, 4),
+        "wall_span_score": round(span_ratio, 2),
         "rel_time_mae": round(raw_mae, 5),
         "centered_time_mae": round(centered_mae, 5),
         "cold_start_offset": round(med, 5),
         "rel_time_p95": round(p95, 5),
         "time_order_score": round(score, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2b. Structural Distance via `lixinqi/rp_expr` (`get_deduped_structural_diff`)
+# ---------------------------------------------------------------------------
+
+
+def _fallback_rp_expr_structural_diff(
+    a_ids: list[int],
+    b_ids: list[int],
+    *,
+    window_size: int = 8,
+) -> float | None:
+    """Pure-Python fallback implementing joint window-k repeat-pattern folding & reachable set diff.
+
+    Used only when `lixinqi/rp_expr` (which depends on `torch`) is not installed in the current
+    environment. Whenever `rp_expr` is importable, `rp_expr.get_deduped_structural_diff` is called
+    directly.
+    """
+    if not a_ids and not b_ids:
+        return None
+    if not a_ids or not b_ids:
+        return 1.0
+
+    sep = -1
+    seq = list(a_ids) + [sep] + list(b_ids)
+    next_sym = max(max(a_ids), max(b_ids)) + 1
+    sym_children: dict[int, tuple[int, ...]] = {}
+
+    while True:
+        best_score = 0
+        best_pat: tuple[int, ...] | None = None
+        best_starts: list[int] = []
+        n = len(seq)
+        max_len = min(window_size, n // 2)
+        if max_len < 2:
+            break
+
+        for L in range(2, max_len + 1):
+            positions: dict[tuple[int, ...], list[int]] = {}
+            for i in range(n - L + 1):
+                sub = tuple(seq[i : i + L])
+                if sep in sub:
+                    continue
+                positions.setdefault(sub, []).append(i)
+            for pat, idxs in positions.items():
+                if len(idxs) < 2:
+                    continue
+                disjoint: list[int] = []
+                last_end = -1
+                for pos in idxs:
+                    if pos >= last_end:
+                        disjoint.append(pos)
+                        last_end = pos + L
+                if len(disjoint) < 2:
+                    continue
+                sc = (L - 1) * (len(disjoint) - 1)
+                if sc > best_score:
+                    best_score = sc
+                    best_pat = pat
+                    best_starts = disjoint
+
+        if best_pat is None:
+            break
+
+        sym_id = next_sym
+        next_sym += 1
+        sym_children[sym_id] = best_pat
+        L = len(best_pat)
+        start_set = set(best_starts)
+        new_seq: list[int] = []
+        i = 0
+        while i < n:
+            if i in start_set:
+                new_seq.append(sym_id)
+                i += L
+            else:
+                new_seq.append(seq[i])
+                i += 1
+        seq = new_seq
+
+    sep_idx = seq.index(sep)
+    left_root = seq[:sep_idx]
+    right_root = seq[sep_idx + 1 :]
+
+    def _reachable(tokens: list[int]) -> set[int]:
+        visited: set[int] = set()
+        stack = list(tokens)
+        while stack:
+            tok = stack.pop()
+            if tok in visited:
+                continue
+            visited.add(tok)
+            if tok in sym_children:
+                stack.extend(sym_children[tok])
+        return visited
+
+    set_a = _reachable(left_root)
+    set_b = _reachable(right_root)
+    union = set_a | set_b
+    if not union:
+        return None
+    return len(set_a ^ set_b) / float(len(union))
+
+
+def rp_expr_structural_similarity(
+    seq_a: Sequence[Any],
+    seq_b: Sequence[Any],
+    *,
+    window_size: int = 8,
+) -> dict[str, Any]:
+    """Compute structural similarity `1 - get_deduped_structural_diff(a, b)` via `lixinqi/rp_expr`."""
+    vocab: dict[Any, int] = {}
+
+    def _encode(seq: Sequence[Any]) -> list[int]:
+        return [vocab.setdefault(item, len(vocab)) for item in seq]
+
+    a_ids = _encode(seq_a)
+    b_ids = _encode(seq_b)
+
+    backend = "rp_expr_fallback"
+    try:
+        from rp_expr import get_deduped_structural_diff  # type: ignore[import-not-found]
+
+        diff = get_deduped_structural_diff(a_ids, b_ids)
+        backend = "lixinqi/rp_expr"
+    except Exception:
+        diff = _fallback_rp_expr_structural_diff(a_ids, b_ids, window_size=window_size)
+
+    if diff is None:
+        diff = 0.0
+    sim = max(0.0, min(1.0, 1.0 - float(diff)))
+    return {
+        "ref_len": len(a_ids),
+        "cand_len": len(b_ids),
+        "vocab_size": len(vocab),
+        "structural_diff": round(float(diff), 6),
+        "similarity": round(sim, 6),
+        "score_0_100": round(sim * 100.0, 2),
+        "backend": backend,
     }
 
 
@@ -563,80 +708,49 @@ def parse_metaops_cuda_logs(
 
 
 def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[str, Any]:
-    """Compare two `CudaTraceProfile` objects (nsys vs nsys, or nsys vs libmetaops_cuda.so)."""
-    # 1. Core workload & runtime API presence coverage
-    check_apis = WORKLOAD_SEQ_APIS | {"cudaMalloc", "cudaMemcpyAsync", "cudaLaunchKernel", "cudaStreamSynchronize", "cudaEventRecord"}
-    ref_active = {k for k in check_apis if ref.api_counts.get(k, 0) > 0}
-    cand_active = {k for k in check_apis if cand.api_counts.get(k, 0) > 0}
-    api_union = ref_active | cand_active
-    api_cov = 1.0 if not api_union else len(ref_active & cand_active) / float(len(api_union))
+    """Compare two `CudaTraceProfile` objects via per-timeline `lixinqi/rp_expr` structural distance.
 
-    # 2. Log-scale count similarity across compute, attention, collective, and runtime APIs
-    cat_pairs = {
-        "cublasLtMatmul": (ref.cublas_gemms, cand.cublas_gemms),
-        "cudnn_sdpa": (ref.cudnn_ops, cand.cudnn_ops),
-        "ncclAllGather": (ref.api_counts.get("ncclAllGather", 0), cand.api_counts.get("ncclAllGather", 0)),
-        "ncclBroadcast": (ref.api_counts.get("ncclBroadcast", 0), cand.api_counts.get("ncclBroadcast", 0)),
-        "ncclAllReduce": (ref.api_counts.get("ncclAllReduce", 0), cand.api_counts.get("ncclAllReduce", 0)),
-        "ncclReduceScatter": (ref.api_counts.get("ncclReduceScatter", 0), cand.api_counts.get("ncclReduceScatter", 0)),
-        "ncclSend": (ref.api_counts.get("ncclSend", 0), cand.api_counts.get("ncclSend", 0)),
-        "ncclRecv": (ref.api_counts.get("ncclRecv", 0), cand.api_counts.get("ncclRecv", 0)),
-        "cudaDeviceSynchronize": (ref.api_counts.get("cudaDeviceSynchronize", 0), cand.api_counts.get("cudaDeviceSynchronize", 0)),
-        "cudaMalloc": (ref.api_counts.get("cudaMalloc", 0), cand.api_counts.get("cudaMalloc", 0)),
-        "cudaLaunchKernel": (ref.api_counts.get("cudaLaunchKernel", 0), cand.api_counts.get("cudaLaunchKernel", 0)),
-        "cudaMemcpyAsync": (ref.api_counts.get("cudaMemcpyAsync", 0), cand.api_counts.get("cudaMemcpyAsync", 0)),
-        "cudaEventRecord": (ref.api_counts.get("cudaEventRecord", 0), cand.api_counts.get("cudaEventRecord", 0)),
-    }
-    per_cat_sim: dict[str, dict[str, Any]] = {}
-    sims: list[float] = []
-    for k, (ra, cb) in cat_pairs.items():
-        if ra == 0 and cb == 0:
-            continue
-        la, lb = math.log1p(ra), math.log1p(cb)
-        s = max(0.0, 1.0 - abs(la - lb) / max(la, lb, 1.0))
-        per_cat_sim[k] = {"ref": ra, "cand": cb, "log_sim": round(s, 4)}
-        sims.append(s)
-    count_sim = sum(sims) / float(len(sims)) if sims else 1.0
+    Because `rp_expr` compares a single ordered timeline while real GPUs execute Compute and NCCL
+    Comm streams asynchronously, we compute `1 - get_deduped_structural_diff` independently per
+    active timeline (Compute stream vs Comm stream) and merge by event count weight:
 
-    # 3. Exact Myers sequence edit similarity on ordered high-level GPU workload events
-    #    Evaluate BOTH global sequence and per-stream (Compute stream vs NCCL Comm stream)
-    #    so asynchronous multi-stream overlap (which causes jitter even on Real-vs-Real) is
-    #    transparently separated from true per-stream ordering fidelity!
+        S = sum_k (N_k * S_k) / sum_k N_k,  S_k = (1 - get_deduped_structural_diff(E_{A,k}, E_{B,k})) * 100
+    """
     ref_wseq = [name for _, name in ref.workload_events]
     cand_wseq = [name for _, name in cand.workload_events]
-    per_stream_detail: dict[str, Any] | None = None
-    if ref_wseq and cand_wseq:
-        seq_res = sequence_edit_similarity(ref_wseq, cand_wseq, max_exact_d=800)
-        compute_ops = {"cublasLtMatmul", "cudnnBackendExecute"}
-        comm_ops = {
-            "ncclAllGather", "ncclBroadcast", "ncclAllReduce",
-            "ncclReduceScatter", "ncclReduce", "ncclSend", "ncclRecv",
-        }
-        ref_comp = [x for x in ref_wseq if x in compute_ops]
-        cand_comp = [x for x in cand_wseq if x in compute_ops]
-        ref_comm = [x for x in ref_wseq if x in comm_ops]
-        cand_comm = [x for x in cand_wseq if x in comm_ops]
-        comp_res = sequence_edit_similarity(ref_comp, cand_comp, max_exact_d=800) if (ref_comp or cand_comp) else None
-        comm_res = sequence_edit_similarity(ref_comm, cand_comm, max_exact_d=800) if (ref_comm or cand_comm) else None
-        stream_sims: list[tuple[int, float]] = []
-        if comp_res is not None:
-            stream_sims.append((len(ref_comp) + len(cand_comp), comp_res["similarity"]))
-        if comm_res is not None:
-            stream_sims.append((len(ref_comm) + len(cand_comm), comm_res["similarity"]))
-        if stream_sims:
-            tot_w = sum(w for w, _ in stream_sims)
-            per_stream_sim = sum(w * s for w, s in stream_sims) / float(tot_w) if tot_w > 0 else seq_res["similarity"]
-        else:
-            per_stream_sim = seq_res["similarity"]
-        per_stream_detail = {
-            "compute_stream": None if comp_res is None else {k: v for k, v in comp_res.items() if k != "matches"},
-            "comm_stream": None if comm_res is None else {k: v for k, v in comm_res.items() if k != "matches"},
-            "weighted_per_stream_similarity": round(per_stream_sim, 6),
-        }
-        # Blend 50% per-stream exact order + 50% global inter-stream order
-        seq_sim = 0.50 * per_stream_sim + 0.50 * seq_res["similarity"]
+    sequence_kind = "workload"
+
+    compute_ops = {"cublasLtMatmul", "cudnnBackendExecute"}
+    comm_ops = {
+        "ncclAllGather",
+        "ncclBroadcast",
+        "ncclAllReduce",
+        "ncclReduceScatter",
+        "ncclReduce",
+        "ncclSend",
+        "ncclRecv",
+    }
+
+    timelines: dict[str, dict[str, Any]] = {}
+    weighted_sum = 0.0
+    total_events = 0
+
+    if ref_wseq or cand_wseq:
+        for tname, ops in (("compute_stream", compute_ops), ("comm_stream", comm_ops)):
+            ra = [x for x in ref_wseq if x in ops]
+            cb = [x for x in cand_wseq if x in ops]
+            if ra or cb:
+                res = rp_expr_structural_similarity(ra, cb)
+                n_ev = len(ra) + len(cb)
+                timelines[tname] = res
+                weighted_sum += n_ev * res["score_0_100"]
+                total_events += n_ev
+
+    if total_events > 0:
+        score = round(weighted_sum / float(total_events), 2)
+        global_rp = rp_expr_structural_similarity(ref_wseq, cand_wseq)
     else:
-        # Fallback to runtime RLE when workload NVTX/kernel timeline is absent
+        # Fallback to runtime RLE sequence when high-level workload events are absent
         def _rle(events: Sequence[tuple[float, str]]) -> list[str]:
             out: list[str] = []
             for _, nm in events:
@@ -646,26 +760,23 @@ def compare_cuda_traces(ref: CudaTraceProfile, cand: CudaTraceProfile) -> dict[s
 
         ref_rle = _rle(ref.ordered_events)
         cand_rle = _rle(cand.ordered_events)
-        seq_res = sequence_edit_similarity(ref_rle, cand_rle, max_exact_d=800) if (ref_rle and cand_rle) else None
-        seq_sim = seq_res["similarity"] if seq_res is not None else count_sim
+        sequence_kind = "runtime_rle"
+        global_rp = rp_expr_structural_similarity(ref_rle, cand_rle)
+        timelines["runtime_rle"] = global_rp
+        score = global_rp["score_0_100"]
 
-    # Weighted CUDA/nsys score: 30% API coverage + 35% category count sim + 35% workload sequence edit sim
-    score = (0.30 * api_cov + 0.35 * count_sim + 0.35 * seq_sim) * 100.0
     return {
         "ref_profile": ref.to_summary_dict(),
         "cand_profile": cand.to_summary_dict(),
-        "api_coverage": round(api_cov, 4),
-        "category_count_similarity": round(count_sim, 4),
-        "workload_sequence_similarity": round(seq_sim, 4),
-        "workload_sequence_detail": None if seq_res is None else {k: v for k, v in seq_res.items() if k != "matches"},
-        "per_stream_sequence_detail": per_stream_detail,
-        "per_category": per_cat_sim,
-        "score_0_100": round(score, 2),
+        "sequence_kind": sequence_kind,
+        "timelines": timelines,
+        "global_rp_expr": global_rp,
+        "score_0_100": score,
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. Storage Payload & VRAM Topology Fidelity + Composite 0–100 Score
+# 4. Data Transfer Volume (`搬运量`) & Composite 0–100 Score
 # ---------------------------------------------------------------------------
 
 
@@ -677,18 +788,22 @@ def _ratio_score(a: float, b: float) -> float:
     return (min(a, b) / max(a, b)) * 100.0
 
 
-def evaluate_io_and_memory(
+def evaluate_transfer_volume(
     ref_summary: dict[str, Any] | None,
     cand_summary: dict[str, Any] | None,
     ref_cuda: CudaTraceProfile | None,
     cand_cuda: CudaTraceProfile | None,
 ) -> dict[str, Any]:
-    """Score `.distcp` shard byte exactness, D2H/H2D transfer bytes, and PyTorch virtual VRAM peak."""
+    """Score pure data transfer volumes (`搬运量`): Checkpoint disk bytes, D2H bytes, and H2D bytes.
+
+    Virtual VRAM peak (`torch.cuda.max_memory_allocated`) is also recorded under `details` as a
+    resource-alignment invariant without mixing memory footprint into transfer volume.
+    """
     components: dict[str, float] = {}
     details: dict[str, Any] = {}
 
     if ref_summary and cand_summary:
-        # 1. Checkpoint shard byte exactness (.distcp & rng.pt)
+        # 1. Checkpoint disk write volume (`.distcp`, `.safetensors`, `.pt`, etc.)
         rf = ref_summary.get("checkpoint", {}).get("files", {})
         cf = cand_summary.get("checkpoint", {}).get("files", {})
         shard_keys = sorted(
@@ -712,17 +827,21 @@ def evaluate_io_and_memory(
                 "diffs": exact_diffs,
             }
 
-        # 2. Virtual VRAM peak (torch.cuda.max_memory_allocated)
+        # Auxiliary resource invariant (not mixed into transfer volume)
         rv = float(ref_summary.get("gpu_peak_mib", 0.0))
         cv = float(cand_summary.get("gpu_peak_mib", 0.0))
         if rv > 0 and cv > 0:
-            components["vram_peak_mib"] = round(_ratio_score(rv, cv), 2)
-            details["vram_peak_mib"] = {"ref": rv, "cand": cv}
+            details["vram_peak_mib"] = {
+                "ref": rv,
+                "cand": cv,
+                "ratio_score": round(_ratio_score(rv, cv), 2),
+            }
 
-    # 3. D2H transfer bytes (actual checkpoint save GPU->Host payload)
+    # 2. D2H transfer bytes (GPU -> Host)
     if ref_cuda and cand_cuda and (ref_cuda.d2h_bytes > 0 or cand_cuda.d2h_bytes > 0):
         components["d2h_bytes"] = round(_ratio_score(ref_cuda.d2h_bytes, cand_cuda.d2h_bytes), 2)
         details["d2h_bytes"] = {"ref": ref_cuda.d2h_bytes, "cand": cand_cuda.d2h_bytes}
+    # 3. H2D transfer bytes (Host -> GPU)
     if ref_cuda and cand_cuda and (ref_cuda.h2d_bytes > 0 or cand_cuda.h2d_bytes > 0):
         components["h2d_bytes"] = round(_ratio_score(ref_cuda.h2d_bytes, cand_cuda.h2d_bytes), 2)
         details["h2d_bytes"] = {"ref": ref_cuda.h2d_bytes, "cand": cand_cuda.h2d_bytes}
@@ -735,30 +854,8 @@ def evaluate_io_and_memory(
     }
 
 
-def evaluate_phase_timings(
-    ref_summary: dict[str, Any] | None,
-    cand_summary: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Compare storage-relevant RL phases weighted by reference duration (avoiding ms-op distortion)."""
-    if not ref_summary or not cand_summary:
-        return {"phases": {}, "storage_phase_score": None}
-    rt = ref_summary.get("timings", {})
-    ct = cand_summary.get("timings", {})
-    phases: dict[str, Any] = {}
-    weighted_sum = 0.0
-    total_ref_s = 0.0
-    for key in ("init_s", "train_step_s", "steady_step_s", "save_ckpt_s", "weight_sync_s", "load_ckpt_s"):
-        if key in rt and key in ct:
-            r_val, c_val = float(rt[key]), float(ct[key])
-            rs = _ratio_score(r_val, c_val)
-            phases[key] = {"ref_s": r_val, "cand_s": c_val, "ratio_score": round(rs, 2)}
-            if key in ("save_ckpt_s", "load_ckpt_s", "weight_sync_s", "steady_step_s") and r_val > 0:
-                weighted_sum += r_val * rs
-                total_ref_s += r_val
-    return {
-        "phases": phases,
-        "storage_phase_score": round(weighted_sum / total_ref_s, 2) if total_ref_s > 0 else None,
-    }
+# Backward-compatible alias
+evaluate_io_and_memory = evaluate_transfer_volume
 
 
 def evaluate_whitebox_fidelity(
@@ -773,8 +870,8 @@ def evaluate_whitebox_fidelity(
     cand_trace_log_path: str | Path | None = None,
     rank_index: int = 0,
 ) -> dict[str, Any]:
-    """Run the full 5-dimension whitebox fidelity evaluation and compute a 0–100 composite score."""
-    # 1 & 2. Python callwatch stack-set + ordered sequence edit distance + relative timing
+    """Run the 5-dimension whitebox fidelity evaluation with core business metrics highlighted."""
+    # 1. Python callwatch stack-set + ordered sequence edit distance + universal timing
     ref_seq, ref_ts, _ref_cnt = extract_callwatch_sequence(ref_cw_path)
     cand_seq, cand_ts, _cand_cnt = extract_callwatch_sequence(cand_cw_path)
 
@@ -783,18 +880,18 @@ def evaluate_whitebox_fidelity(
     cw_time_seq = _relative_time_alignment(ref_ts, cand_ts, cw_seq_full["matches"])
     cw_seq = {k: v for k, v in cw_seq_full.items() if k != "matches"}
 
-    # Optional run summary JSONs
+    # Universal timing & pacing score (zero manual phase instrumentation):
+    # 50% relative call timeline alignment + 50% end-to-end wall-clock span ratio
+    s_timing_order = round(
+        0.50 * cw_time_seq["time_order_score"] + 0.50 * cw_time_seq["wall_span_score"],
+        2,
+    )
+
+    # Optional run summary JSONs (for checkpoint disk bytes & auxiliary VRAM check)
     ref_summary = json.loads(Path(ref_summary_path).read_text(encoding="utf-8")) if ref_summary_path else None
     cand_summary = json.loads(Path(cand_summary_path).read_text(encoding="utf-8")) if cand_summary_path else None
-    phase_res = evaluate_phase_timings(ref_summary, cand_summary)
 
-    # Combine relative-timestamp order score (60%) + storage I/O phase duration score (40%)
-    if phase_res["storage_phase_score"] is not None:
-        s_cw_time = round(0.60 * cw_time_seq["time_order_score"] + 0.40 * phase_res["storage_phase_score"], 2)
-    else:
-        s_cw_time = cw_time_seq["time_order_score"]
-
-    # 4. Bottom-layer CUDA / NCCL / cuDNN trace comparison (nsys vs nsys OR nsys vs MetaOps)
+    # 2. Bottom-layer GPU trace comparison purely via `lixinqi/rp_expr` structural distance
     ref_cuda: CudaTraceProfile | None = None
     cand_cuda: CudaTraceProfile | None = None
     cuda_cmp: dict[str, Any] | None = None
@@ -808,23 +905,25 @@ def evaluate_whitebox_fidelity(
     if ref_cuda is not None and cand_cuda is not None:
         cuda_cmp = compare_cuda_traces(ref_cuda, cand_cuda)
 
-    # 5. Storage payload & VRAM topology fidelity
-    io_mem = evaluate_io_and_memory(ref_summary, cand_summary, ref_cuda, cand_cuda)
+    # 3. Pure data transfer volume (`搬运量`: Checkpoint disk bytes + D2H + H2D)
+    transfer_vol = evaluate_transfer_volume(ref_summary, cand_summary, ref_cuda, cand_cuda)
 
-    # Weighted Composite Whitebox Fidelity Score (0–100)
+    # Weighted Composite Whitebox Fidelity Score (0–100):
+    # Core business metrics (60%): transfer_volume (30%) + timing_order (30%)
+    # Execution path fidelity (40%): cuda_rp_expr (15%) + cw_sequence_edit (15%) + cw_stack_set (10%)
     weights = {
-        "cw_stack_set": 0.20,
-        "cw_sequence_edit": 0.25,
-        "cw_temporal_io": 0.15,
-        "cuda_nsys_trace": 0.20,
-        "storage_vram_fidelity": 0.20,
+        "transfer_volume": 0.30,
+        "timing_order": 0.30,
+        "cuda_rp_expr": 0.15,
+        "cw_sequence_edit": 0.15,
+        "cw_stack_set": 0.10,
     }
     sub_scores = {
-        "cw_stack_set": cw_set["score_0_100"],
+        "transfer_volume": transfer_vol["score_0_100"] if transfer_vol["components"] else None,
+        "timing_order": s_timing_order,
+        "cuda_rp_expr": cuda_cmp["score_0_100"] if cuda_cmp is not None else None,
         "cw_sequence_edit": cw_seq["score_0_100"],
-        "cw_temporal_io": s_cw_time,
-        "cuda_nsys_trace": cuda_cmp["score_0_100"] if cuda_cmp is not None else None,
-        "storage_vram_fidelity": io_mem["score_0_100"] if io_mem["components"] else None,
+        "cw_stack_set": cw_set["score_0_100"],
     }
 
     active_w = sum(weights[k] for k, v in sub_scores.items() if v is not None)
@@ -838,13 +937,12 @@ def evaluate_whitebox_fidelity(
         "composite_score_0_100": round(composite, 2),
         "weights": weights,
         "sub_scores": sub_scores,
-        "callwatch_set": cw_set,
-        "callwatch_sequence_edit": cw_seq,
-        "callwatch_temporal": {
+        "transfer_volume_comparison": transfer_vol,
+        "timing_order_comparison": {
             "sequence_time_alignment": cw_time_seq,
-            "phase_timings": phase_res,
-            "score_0_100": s_cw_time,
+            "score_0_100": s_timing_order,
         },
-        "cuda_nsys_comparison": cuda_cmp,
-        "storage_vram_comparison": io_mem,
+        "cuda_rp_expr_comparison": cuda_cmp,
+        "callwatch_sequence_edit": cw_seq,
+        "callwatch_set": cw_set,
     }
