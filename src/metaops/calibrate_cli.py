@@ -498,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--api-log", default=None, help="Dump per-API call counts JSON to path (supports %%r / %%p)")
     p_run.add_argument("--trace-log", default=None, help="Dump ordered timestamped CUDA API JSONL trace to path (supports %%r / %%p)")
+    p_run.add_argument("--call-log", default=None, help="Override the automatic CUDA JSONL output path (supports %%r / %%p; default: unique metaops-cuda-calls-*.jsonl in the working directory)")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
     p_eval = sub.add_parser(
@@ -548,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             control_plane_cpu=not args.no_control_plane_cpu,
             api_log_path=args.api_log,
             trace_log_path=args.trace_log,
+            call_log_path=args.call_log,
             prepend_soname_shims=args.soname_shims,
         )
         return int(res.returncode)

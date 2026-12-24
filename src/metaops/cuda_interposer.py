@@ -140,14 +140,14 @@ def build_cuda_interposer(
 
     csrc = find_csrc_dir()
     src_c = csrc / "metaops_cuda.c"
-    src_h = csrc / "metaops_cuda.h"
     src_map = csrc / "metaops_cuda.map"
 
     target_dir = Path(out_dir) if out_dir is not None else default_shim_build_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     so_path = target_dir / "libmetaops_cuda.so"
 
-    latest_src_mtime = max(src_c.stat().st_mtime, src_h.stat().st_mtime, src_map.stat().st_mtime)
+    capture_c = csrc / "metaops_call_log.c"
+    latest_src_mtime = max(p.stat().st_mtime for p in csrc.iterdir() if p.suffix in {".c", ".h", ".map"})
     needs_build = force or (not so_path.is_file()) or (so_path.stat().st_mtime < latest_src_mtime)
 
     if needs_build:
@@ -167,6 +167,7 @@ def build_cuda_interposer(
             f"-Wl,--version-script={src_map}",
             "-Wl,-soname,libmetaops_cuda.so",
             str(src_c),
+            str(capture_c),
             "-o",
             str(tmp_so),
             "-ldl",
@@ -174,7 +175,7 @@ def build_cuda_interposer(
             "-lpthread",
             "-lm",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if res.returncode != 0:
             tmp_so.unlink(missing_ok=True)
             raise RuntimeError(
@@ -271,10 +272,11 @@ def cuda_interposer_env(
     control_plane_cpu: bool = True,
     api_log_path: str | Path | None = None,
     trace_log_path: str | Path | None = None,
+    call_log_path: str | Path | None = None,
     base_env: Mapping[str, str] | None = None,
     prepend_soname_shims: bool = False,
 ) -> dict[str, str]:
-    """Build environment variables that inject `libmetaops_cuda.so` via `LD_PRELOAD`."""
+    """Inject the Mock library; call_log_path overrides its automatic log location."""
     so_path = (
         Path(lib_path).resolve()
         if lib_path is not None
@@ -307,6 +309,8 @@ def cuda_interposer_env(
         env["METAOPS_CUDA_API_LOG"] = str(api_log_path)
     if trace_log_path is not None:
         env["METAOPS_CUDA_TRACE_LOG"] = str(trace_log_path)
+    if call_log_path is not None:
+        env["METAOPS_CUDA_CALL_LOG"] = str(call_log_path)
     if control_plane_cpu:
         env["METAOPS_CUDA_CONTROL_PLANE_CPU"] = "1"
         hook_dir = Path(__file__).resolve().parent / "_blackbox_hook"
@@ -329,6 +333,7 @@ def run_with_cuda_interposer(
     control_plane_cpu: bool = True,
     api_log_path: str | Path | None = None,
     trace_log_path: str | Path | None = None,
+    call_log_path: str | Path | None = None,
     prepend_soname_shims: bool = False,
     extra_env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
@@ -350,6 +355,7 @@ def run_with_cuda_interposer(
         control_plane_cpu=control_plane_cpu,
         api_log_path=api_log_path,
         trace_log_path=trace_log_path,
+        call_log_path=call_log_path,
         base_env=base,
         prepend_soname_shims=prepend_soname_shims,
     )
