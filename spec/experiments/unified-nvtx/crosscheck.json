@@ -1,0 +1,600 @@
+{
+  "ranges": 2396025,
+  "exit_markers": 2396025,
+  "range_errors": [],
+  "summaries": [
+    {
+      "type": "summary",
+      "pid": 11066,
+      "calls": 4036076,
+      "written": 4036076,
+      "dropped": 0,
+      "io_error": 0,
+      "unresolved_driver_symbols": 498,
+      "unsupported_driver_calls": 0
+    },
+    {
+      "type": "summary",
+      "pid": 11073,
+      "calls": 0,
+      "written": 0,
+      "dropped": 0,
+      "io_error": 0,
+      "unresolved_driver_symbols": 0,
+      "unsupported_driver_calls": 0
+    },
+    {
+      "type": "summary",
+      "pid": 11096,
+      "calls": 0,
+      "written": 0,
+      "dropped": 0,
+      "io_error": 0,
+      "unresolved_driver_symbols": 0,
+      "unsupported_driver_calls": 0
+    }
+  ],
+  "threads": {
+    "('request 0 steps=4', 11394)": {
+      "nvtx": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('request 0 steps=4', 11066)": {
+      "nvtx": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('request 1 steps=4', 11394)": {
+      "nvtx": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('request 1 steps=4', 11066)": {
+      "nvtx": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('request 2 steps=4', 11394)": {
+      "nvtx": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 798635,
+        "sha256": "7cb4c842adab86db3dd3644e1d1e1dfcc13ca25c8cfce70c855a6859d6ec1859",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 518799,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 181435,
+          "cuda_runtime:cudaStreamIsCapturing": 1296,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 5,
+          "cuda_runtime:cudaMemcpyAsync": 323,
+          "cuda_runtime:cudaStreamSynchronize": 57,
+          "cuda_runtime:cudaLaunchKernel": 37963,
+          "cuda_runtime:cudaGetLastError": 40943,
+          "cuda_runtime:cudaEventCreateWithFlags": 481,
+          "cuda_runtime:cudaEventRecordWithFlags": 480,
+          "cuda_runtime:cudaStreamWaitEvent": 480,
+          "cuda_runtime:cudaEventDestroy": 480,
+          "cuda_driver:cuCtxGetCurrent": 13846,
+          "cuda_runtime:cudaFuncSetAttribute": 1216,
+          "cuda_runtime:cudaDeviceGetAttribute": 792,
+          "cuda_runtime:cudaFuncGetAttributes": 2,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 32,
+          "cuda_runtime:cudaMemsetAsync": 4,
+          "cuda_runtime:cudaEventRecord": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('request 2 steps=4', 11066)": {
+      "nvtx": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 40,
+        "sha256": "82e86e67f116122188806e635e1ea6b231d1d102c8e895a2de8430c0c764ac22",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 24,
+          "cuda_runtime:cudaStreamWaitEvent": 1,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 7,
+          "cuda_runtime:cudaEventDestroy": 1,
+          "cuda_runtime:cudaStreamIsCapturing": 2,
+          "cuda_runtime:cudaMemcpyAsync": 2,
+          "cuda_runtime:cudaStreamSynchronize": 2,
+          "cuda_runtime:cudaDeviceSynchronize": 1
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('all', 11394)": {
+      "nvtx": {
+        "count": 2395905,
+        "sha256": "ed1063e79beaa52c0d25b3180fb7046fdf247660581581aa89fb05e4f97a16ec",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 1556397,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 544305,
+          "cuda_runtime:cudaStreamIsCapturing": 3888,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 15,
+          "cuda_runtime:cudaMemcpyAsync": 969,
+          "cuda_runtime:cudaStreamSynchronize": 171,
+          "cuda_runtime:cudaLaunchKernel": 113889,
+          "cuda_runtime:cudaGetLastError": 122829,
+          "cuda_runtime:cudaEventCreateWithFlags": 1443,
+          "cuda_runtime:cudaEventRecordWithFlags": 1440,
+          "cuda_runtime:cudaStreamWaitEvent": 1440,
+          "cuda_runtime:cudaEventDestroy": 1440,
+          "cuda_driver:cuCtxGetCurrent": 41538,
+          "cuda_runtime:cudaFuncSetAttribute": 3648,
+          "cuda_runtime:cudaDeviceGetAttribute": 2376,
+          "cuda_runtime:cudaFuncGetAttributes": 6,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 96,
+          "cuda_runtime:cudaMemsetAsync": 12,
+          "cuda_runtime:cudaEventRecord": 3
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 2395905,
+        "sha256": "ed1063e79beaa52c0d25b3180fb7046fdf247660581581aa89fb05e4f97a16ec",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 1556397,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 544305,
+          "cuda_runtime:cudaStreamIsCapturing": 3888,
+          "cuda_runtime:cudaStreamGetCaptureInfo": 15,
+          "cuda_runtime:cudaMemcpyAsync": 969,
+          "cuda_runtime:cudaStreamSynchronize": 171,
+          "cuda_runtime:cudaLaunchKernel": 113889,
+          "cuda_runtime:cudaGetLastError": 122829,
+          "cuda_runtime:cudaEventCreateWithFlags": 1443,
+          "cuda_runtime:cudaEventRecordWithFlags": 1440,
+          "cuda_runtime:cudaStreamWaitEvent": 1440,
+          "cuda_runtime:cudaEventDestroy": 1440,
+          "cuda_driver:cuCtxGetCurrent": 41538,
+          "cuda_runtime:cudaFuncSetAttribute": 3648,
+          "cuda_runtime:cudaDeviceGetAttribute": 2376,
+          "cuda_runtime:cudaFuncGetAttributes": 6,
+          "cuda_runtime:cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 96,
+          "cuda_runtime:cudaMemsetAsync": 12,
+          "cuda_runtime:cudaEventRecord": 3
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamIsCapturing",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamGetCaptureInfo",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    },
+    "('all', 11066)": {
+      "nvtx": {
+        "count": 120,
+        "sha256": "e98d6c9858295f55a765ee34a806794df7e866a4a28df5debe4131569496df95",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 72,
+          "cuda_runtime:cudaStreamWaitEvent": 3,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 21,
+          "cuda_runtime:cudaEventDestroy": 3,
+          "cuda_runtime:cudaStreamIsCapturing": 6,
+          "cuda_runtime:cudaMemcpyAsync": 6,
+          "cuda_runtime:cudaStreamSynchronize": 6,
+          "cuda_runtime:cudaDeviceSynchronize": 3
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "jsonl": {
+        "count": 120,
+        "sha256": "e98d6c9858295f55a765ee34a806794df7e866a4a28df5debe4131569496df95",
+        "counts": {
+          "cuda_runtime:cudaGetDevice": 72,
+          "cuda_runtime:cudaStreamWaitEvent": 3,
+          "cuda_driver:cuDevicePrimaryCtxGetState": 21,
+          "cuda_runtime:cudaEventDestroy": 3,
+          "cuda_runtime:cudaStreamIsCapturing": 6,
+          "cuda_runtime:cudaMemcpyAsync": 6,
+          "cuda_runtime:cudaStreamSynchronize": 6,
+          "cuda_runtime:cudaDeviceSynchronize": 3
+        },
+        "first": [
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaStreamWaitEvent",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_runtime:cudaGetDevice",
+          "cuda_driver:cuDevicePrimaryCtxGetState",
+          "cuda_runtime:cudaGetDevice"
+        ]
+      },
+      "equal": true
+    }
+  },
+  "passed": true
+}

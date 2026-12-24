@@ -87,6 +87,7 @@ METAOPS_CUDA_1.0 {
         cuOccupancy*;
         cuTensorMap*;
         cuGetProcAddress*;
+        cuGetExportTable;
         cuGetError*;
         nccl*;
         nvml*;

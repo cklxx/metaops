@@ -14,11 +14,12 @@
  * Build:
  *   gcc -O2 -shared -fPIC -Wall -Wextra \
  *       -Wl,--version-script=metaops_cuda.map \
- *       metaops_cuda.c -o libmetaops_cuda.so -lpthread -lm
+ *       metaops_cuda.c metaops_nvtx.c -o libmetaops_cuda.so -ldl -lrt -lpthread -lm
  */
 
 #define _GNU_SOURCE
 #include "metaops_cuda.h"
+#include "metaops_api_trace.h"
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -40,18 +41,8 @@
 #include <stddef.h>
 #include <unistd.h>
 
-/* Optional header-only NVIDIA NVTX v3 support for Zero-GPU `nsys profile -t nvtx` timelines */
-#if defined(__has_include)
-#  if __has_include(<nvtx3/nvToolsExt.h>)
-#    include <nvtx3/nvToolsExt.h>
-#    define METAOPS_HAVE_NVTX3 1
-#  elif __has_include("/usr/local/cuda/include/nvtx3/nvToolsExt.h")
-#    include "/usr/local/cuda/include/nvtx3/nvToolsExt.h"
-#    define METAOPS_HAVE_NVTX3 1
-#  endif
-#endif
-#ifndef METAOPS_HAVE_NVTX3
-#  define METAOPS_HAVE_NVTX3 0
+#ifndef METAOPS_CUDA_VERSION
+#  define METAOPS_CUDA_VERSION 12090
 #endif
 
 /* --------------------------------------------------------------------------
@@ -108,6 +99,9 @@ static int g_paced = 0;
 static double g_last_paced_sim_us = 0.0;
 static double g_last_paced_wall_us = 0.0;
 static MetaOpsCudaStats g_stats;
+static unsigned char g_device_prop_snapshot[4096];
+static size_t g_device_prop_snapshot_size;
+static int g_device_attrs[256], g_device_attr_present[256];
 static __thread int t_current_device = 0;
 static __thread int t_last_error = 0;
 static __thread int t_capture_mode = 0;
@@ -168,67 +162,6 @@ static size_t g_api_trace_len = 0;
 static int g_api_trace_enabled = 0;
 static double g_init_t0_us = 0.0;
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_nvtx_enabled = 0;
-#if METAOPS_HAVE_NVTX3
-static nvtxDomainHandle_t g_nvtx_domain = NULL;
-#endif
-
-static inline int is_nvtx_traced_api(const char *name) {
-    return (strcmp(name, "cudaMalloc") == 0 ||
-            strcmp(name, "cudaFree") == 0 ||
-            strcmp(name, "cudaMemcpy") == 0 ||
-            strcmp(name, "cudaMemcpyAsync") == 0 ||
-            strcmp(name, "cudaMemset") == 0 ||
-            strcmp(name, "cudaMemsetAsync") == 0 ||
-            strcmp(name, "cudaLaunchKernel") == 0 ||
-            strcmp(name, "cudaLaunchKernelExC") == 0 ||
-            strcmp(name, "cuLaunchKernelEx") == 0 ||
-            strcmp(name, "cudaStreamSynchronize") == 0 ||
-            strcmp(name, "cudaDeviceSynchronize") == 0 ||
-            strcmp(name, "cudaEventRecord") == 0 ||
-            strcmp(name, "cudaStreamWaitEvent") == 0 ||
-            strcmp(name, "cublasLtMatmul") == 0 ||
-            strcmp(name, "cudnnBackendExecute") == 0 ||
-            strcmp(name, "ncclAllReduce") == 0 ||
-            strcmp(name, "ncclAllGather") == 0 ||
-            strcmp(name, "ncclBroadcast") == 0 ||
-            strcmp(name, "ncclReduceScatter") == 0 ||
-            strcmp(name, "ncclReduce") == 0 ||
-            strcmp(name, "ncclSend") == 0 ||
-            strcmp(name, "ncclRecv") == 0);
-}
-
-static inline uint32_t nvtx_color_for_api(const char *name) {
-    if (strncmp(name, "cudaLaunch", 10) == 0 || strncmp(name, "cuLaunch", 8) == 0) return 0xFF3B82F6U; /* blue */
-    if (strncmp(name, "cudaMemcpy", 10) == 0) return 0xFF10B981U; /* green */
-    if (strncmp(name, "cudaMemset", 10) == 0) return 0xFF06B6D4U; /* cyan */
-    if (strcmp(name, "cudaStreamSynchronize") == 0 || strcmp(name, "cudaDeviceSynchronize") == 0) return 0xFFEF4444U; /* red */
-    if (strcmp(name, "cudaEventRecord") == 0 || strcmp(name, "cudaStreamWaitEvent") == 0) return 0xFFF59E0BU; /* amber */
-    if (strncmp(name, "cudaMalloc", 10) == 0 || strcmp(name, "cudaFree") == 0) return 0xFF6366F1U; /* indigo */
-    if (strncmp(name, "cublas", 6) == 0) return 0xFF8B5CF6U; /* purple */
-    if (strncmp(name, "cudnn", 5) == 0) return 0xFFEC4899U; /* pink */
-    if (strncmp(name, "nccl", 4) == 0) return 0xFF14B8A6U; /* teal */
-    return 0xFF64748BU;
-}
-
-static inline void nvtx_mark_api(const char *name) {
-#if METAOPS_HAVE_NVTX3
-    if (!g_nvtx_enabled || !g_nvtx_domain || !name || !is_nvtx_traced_api(name)) return;
-    nvtxEventAttributes_t attr;
-    memset(&attr, 0, sizeof(attr));
-    attr.version = NVTX_VERSION;
-    attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
-    attr.colorType = NVTX_COLOR_ARGB;
-    attr.color = nvtx_color_for_api(name);
-    attr.messageType = NVTX_MESSAGE_TYPE_ASCII;
-    attr.message.ascii = name;
-    nvtxDomainRangePushEx(g_nvtx_domain, &attr);
-    nvtxDomainRangePop(g_nvtx_domain);
-#else
-    (void)name;
-#endif
-}
-
 static inline int is_noisy_getter_api(const char *name) {
     /* Filter high-frequency stateless queries so the ordered timeline mirrors nsys GPU ops */
     return (strcmp(name, "cudaGetDevice") == 0 ||
@@ -240,7 +173,6 @@ static inline int is_noisy_getter_api(const char *name) {
 
 static void record_api_call(const char *name) {
     if (!name) return;
-    nvtx_mark_api(name);
     pthread_mutex_lock(&g_api_mu);
     if (g_api_trace_enabled && g_api_trace && g_api_trace_len < API_TRACE_MAX && !is_noisy_getter_api(name)) {
         double now = now_monotonic_us();
@@ -343,6 +275,38 @@ static void init_interposer(void) {
         else if (strcasecmp(prof, "h200") == 0) g_hw = HW_H200;
         else if (strcasecmp(prof, "b200") == 0) g_hw = HW_B200;
     }
+    const char *snapshot = getenv("METAOPS_CUDA_DEVICE_PROPERTIES");
+    if (snapshot && *snapshot) {
+        FILE *fp = fopen(snapshot, "rb");
+        if (fp) {
+            g_device_prop_snapshot_size = fread(g_device_prop_snapshot, 1,
+                                               sizeof(g_device_prop_snapshot), fp);
+            fclose(fp);
+            if (g_device_prop_snapshot_size >= 256 &&
+                memchr(g_device_prop_snapshot, 0, 256))
+                g_hw.device_name = (const char *)g_device_prop_snapshot;
+        }
+    }
+    const char *attributes = getenv("METAOPS_CUDA_DEVICE_ATTRIBUTES");
+    if (attributes && *attributes) {
+        FILE *fp = fopen(attributes, "r");
+        if (fp) {
+            int attr, value;
+            while (fscanf(fp, "%d %d", &attr, &value) == 2) {
+                if (attr > 0 && attr < 256) {
+                    g_device_attrs[attr] = value;
+                    g_device_attr_present[attr] = 1;
+                }
+            }
+            fclose(fp);
+        }
+        if (g_device_attr_present[75]) g_hw.major = g_device_attrs[75];
+        if (g_device_attr_present[76]) g_hw.minor = g_device_attrs[76];
+        if (g_device_attr_present[16]) g_hw.num_sms = g_device_attrs[16];
+        if (g_device_attr_present[38]) g_hw.l2_cache_bytes = g_device_attrs[38];
+    }
+    const char *memory = getenv("METAOPS_CUDA_DEVICE_TOTAL_MEMORY");
+    if (memory && *memory) g_hw.total_mem_bytes = strtoull(memory, NULL, 10);
     const char *ngpu = getenv("METAOPS_CUDA_NUM_GPUS");
     if (ngpu && atoi(ngpu) > 0) g_num_gpus = atoi(ngpu);
     const char *slim = getenv("METAOPS_CUDA_SMALL_BACK_LIMIT");
@@ -362,14 +326,6 @@ static void init_interposer(void) {
     if (trace_tpl && trace_tpl[0] != '\0') {
         g_api_trace = (ApiTraceEntry *)calloc(API_TRACE_MAX, sizeof(ApiTraceEntry));
         if (g_api_trace) g_api_trace_enabled = 1;
-    }
-    const char *nvtx_env = getenv("METAOPS_CUDA_NVTX");
-    const char *in_nsys = getenv("IS_PROCESS_PROFILED_BY_NSYS");
-    if ((nvtx_env && atoi(nvtx_env) != 0) || (in_nsys && atoi(in_nsys) != 0 && (!nvtx_env || atoi(nvtx_env) != 0))) {
-#if METAOPS_HAVE_NVTX3
-        g_nvtx_domain = nvtxDomainCreateA("metaops_cuda");
-        if (g_nvtx_domain) g_nvtx_enabled = 1;
-#endif
     }
 
     g_ring_buf = (unsigned char *)calloc(1, g_ring_bytes > 0 ? g_ring_bytes : 4096);
@@ -585,6 +541,19 @@ typedef struct dim3 {
 } dim3;
 
 static void fill_cuda_device_prop(void *prop_raw, int device) {
+#ifdef METAOPS_CUDA_DEVICE_PROP_SIZE
+    /* Snapshot must have been captured with the same Runtime ABI as this build. */
+    if (g_device_prop_snapshot_size >= METAOPS_CUDA_DEVICE_PROP_SIZE) {
+        memcpy(prop_raw, g_device_prop_snapshot, METAOPS_CUDA_DEVICE_PROP_SIZE);
+        return;
+    }
+    extern void metaops_fill_typed_device_properties(void *, const char *, int,
+                                                     int, int, size_t, int, int);
+    metaops_fill_typed_device_properties(prop_raw, g_hw.device_name, g_hw.major,
+                                        g_hw.minor, g_hw.num_sms,
+                                        g_hw.total_mem_bytes, g_hw.l2_cache_bytes, device);
+    return;
+#endif
     /* Exact CUDA 12.x struct cudaDeviceProp layout (1032 bytes, verified on CUDA 12.9) */
     unsigned char *b = (unsigned char *)prop_raw;
     memset(b, 0, 1032);
@@ -624,6 +593,7 @@ static void fill_cuda_device_prop(void *prop_raw, int device) {
 
 static int query_device_attr(int attr, int device) {
     (void)device;
+    if (attr > 0 && attr < 256 && g_device_attr_present[attr]) return g_device_attrs[attr];
     switch (attr) {
         case 1: return 1024;                 /* MaxThreadsPerBlock */
         case 2: return 1024;                 /* MaxBlockDimX */
@@ -661,109 +631,137 @@ static int query_device_attr(int attr, int device) {
     }
 }
 
-cudaError_t cudaGetDeviceCount(int *count) {
+METAOPS_API(cudaError_t, cudaGetDeviceCount, 2,
+    (int *count), (count)) {
     record_api_call("cudaGetDeviceCount");
     ensure_init();
     if (count) *count = g_num_gpus;
     return 0;
 }
 
-cudaError_t cudaSetDevice(int device) {
+METAOPS_API(cudaError_t, cudaSetDevice, 2,
+    (int device), (device)) {
     record_api_call("cudaSetDevice");
     ensure_init();
     t_current_device = (device >= 0 && device < g_num_gpus) ? device : 0;
     return 0;
 }
 
-cudaError_t cudaGetDevice(int *device) {
+METAOPS_API(cudaError_t, cudaGetDevice, 2,
+    (int *device), (device)) {
     record_api_call("cudaGetDevice");
     ensure_init();
     if (device) *device = t_current_device;
     return 0;
 }
 
-cudaError_t cudaGetDeviceProperties(void *prop, int device) {
+METAOPS_API(cudaError_t, cudaGetDeviceProperties, 2,
+    (void *prop, int device), (prop, device)) {
     ensure_init();
     if (prop) fill_cuda_device_prop(prop, device);
     return 0;
 }
 
-cudaError_t cudaGetDeviceProperties_v2(void *prop, int device) {
-    return cudaGetDeviceProperties(prop, device);
+METAOPS_API(cudaError_t, cudaGetDeviceProperties_v2, 2,
+    (void *prop, int device), (prop, device)) {
+    return metaops_impl_cudaGetDeviceProperties(prop, device);
 }
 
-cudaError_t cudaDeviceGetAttribute(int *value, int attr, int device) {
+METAOPS_API(cudaError_t, cudaDeviceGetAttribute, 2,
+    (int *value, int attr, int device), (value, attr, device)) {
     ensure_init();
     if (value) *value = query_device_attr(attr, device);
     return 0;
 }
 
-cudaError_t cudaDeviceGetPCIBusId(char *pciBusId, int len, int device) {
+METAOPS_API(cudaError_t, cudaDeviceGetPCIBusId, 2,
+    (char *pciBusId, int len, int device), (pciBusId, len, device)) {
     ensure_init();
     if (pciBusId && len > 0) snprintf(pciBusId, (size_t)len, "0000:%02x:00.0", device & 0xFF);
     return 0;
 }
 
-cudaError_t cudaDeviceCanAccessPeer(int *canAccessPeer, int device, int peerDevice) {
+METAOPS_API(cudaError_t, cudaDeviceCanAccessPeer, 2,
+    (int *canAccessPeer, int device, int peerDevice), (canAccessPeer, device, peerDevice)) {
     (void)device; (void)peerDevice;
     if (canAccessPeer) *canAccessPeer = 1;
     return 0;
 }
 
-cudaError_t cudaDeviceEnablePeerAccess(int peerDevice, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaDeviceEnablePeerAccess, 2,
+    (int peerDevice, unsigned int flags), (peerDevice, flags)) {
     (void)peerDevice; (void)flags;
     return 0;
 }
 
-cudaError_t cudaDeviceGetStreamPriorityRange(int *leastPriority, int *greatestPriority) {
+METAOPS_API(cudaError_t, cudaDeviceGetStreamPriorityRange, 2,
+    (int *leastPriority, int *greatestPriority), (leastPriority, greatestPriority)) {
     if (leastPriority) *leastPriority = 0;
     if (greatestPriority) *greatestPriority = -5;
     return 0;
 }
 
-cudaError_t cudaDeviceGetDefaultMemPool(void **memPool, int device) {
+METAOPS_API(cudaError_t, cudaDeviceGetDefaultMemPool, 2,
+    (void **memPool, int device), (memPool, device)) {
     if (memPool) *memPool = (void *)(uintptr_t)(0x1000 + (device & 0xFF));
     return 0;
 }
 
-cudaError_t cudaDeviceSynchronize(void) { record_api_call("cudaDeviceSynchronize"); ensure_init(); maybe_pace_to_sim_clock(); return 0; }
-cudaError_t cudaDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
-cudaError_t cudaRuntimeGetVersion(int *v) { if (v) *v = 12090; return 0; }
-cudaError_t cudaGetLastError(void) { int e = t_last_error; t_last_error = 0; return e; }
-cudaError_t cudaPeekAtLastError(void) { return t_last_error; }
-const char *cudaGetErrorName(cudaError_t e) { return e == 0 ? "cudaSuccess" : "cudaErrorUnknown"; }
-const char *cudaGetErrorString(cudaError_t e) { return e == 0 ? "no error" : "mock cuda error"; }
+METAOPS_API(cudaError_t, cudaDeviceSynchronize, 2,
+    (void), ()) { record_api_call("cudaDeviceSynchronize"); ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+METAOPS_API(cudaError_t, cudaDriverGetVersion, 2,
+    (int *v), (v)) { if (v) *v = METAOPS_CUDA_VERSION; return 0; }
+METAOPS_API(cudaError_t, cudaRuntimeGetVersion, 2,
+    (int *v), (v)) { if (v) *v = METAOPS_CUDA_VERSION; return 0; }
+METAOPS_API(cudaError_t, cudaGetLastError, 2,
+    (void), ()) { int e = t_last_error; t_last_error = 0; return e; }
+METAOPS_API(cudaError_t, cudaPeekAtLastError, 2,
+    (void), ()) { return t_last_error; }
+METAOPS_API_STRING(cudaGetErrorName, 2,
+    (cudaError_t e), (e)) { return e == 0 ? "cudaSuccess" : "cudaErrorUnknown"; }
+METAOPS_API_STRING(cudaGetErrorString, 2,
+    (cudaError_t e), (e)) { return e == 0 ? "no error" : "mock cuda error"; }
 
 /* Memory */
-cudaError_t cudaMalloc(void **devPtr, size_t size) {
+METAOPS_API(cudaError_t, cudaMalloc, 2,
+    (void **devPtr, size_t size), (devPtr, size)) {
     record_api_call("cudaMalloc");
     if (!devPtr) return 1;
     *devPtr = vmem_alloc(size, 0);
     return *devPtr ? 0 : 2;
 }
 
-cudaError_t cudaMallocAsync(void **devPtr, size_t size, cudaStream_t hStream) {
+METAOPS_API(cudaError_t, cudaMallocAsync, 2,
+    (void **devPtr, size_t size, cudaStream_t hStream), (devPtr, size, hStream)) {
     record_api_call("cudaMallocAsync");
     (void)hStream;
-    return cudaMalloc(devPtr, size);
+    return metaops_impl_cudaMalloc(devPtr, size);
 }
 
-cudaError_t cudaFree(void *devPtr) { record_api_call("cudaFree"); vmem_free(devPtr); return 0; }
-cudaError_t cudaFreeAsync(void *devPtr, cudaStream_t hStream) { (void)hStream; vmem_free(devPtr); return 0; }
+METAOPS_API(cudaError_t, cudaFree, 2,
+    (void *devPtr), (devPtr)) { record_api_call("cudaFree"); vmem_free(devPtr); return 0; }
+METAOPS_API(cudaError_t, cudaFreeAsync, 2,
+    (void *devPtr, cudaStream_t hStream), (devPtr, hStream)) { (void)hStream; vmem_free(devPtr); return 0; }
 
-cudaError_t cudaHostAlloc(void **pHost, size_t size, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaHostAlloc, 2,
+    (void **pHost, size_t size, unsigned int flags), (pHost, size, flags)) {
     (void)flags;
     if (!pHost) return 1;
     *pHost = vmem_alloc(size, 1);
     return *pHost ? 0 : 2;
 }
 
-cudaError_t cudaMallocHost(void **ptr, size_t size) { return cudaHostAlloc(ptr, size, 0); }
-cudaError_t cudaFreeHost(void *ptr) { vmem_free(ptr); return 0; }
-cudaError_t cudaHostRegister(void *ptr, size_t size, unsigned int flags) { (void)ptr; (void)size; (void)flags; return 0; }
-cudaError_t cudaHostUnregister(void *ptr) { (void)ptr; return 0; }
+METAOPS_API(cudaError_t, cudaMallocHost, 2,
+    (void **ptr, size_t size), (ptr, size)) { return metaops_impl_cudaHostAlloc(ptr, size, 0); }
+METAOPS_API(cudaError_t, cudaFreeHost, 2,
+    (void *ptr), (ptr)) { vmem_free(ptr); return 0; }
+METAOPS_API(cudaError_t, cudaHostRegister, 2,
+    (void *ptr, size_t size, unsigned int flags), (ptr, size, flags)) { (void)ptr; (void)size; (void)flags; return 0; }
+METAOPS_API(cudaError_t, cudaHostUnregister, 2,
+    (void *ptr), (ptr)) { (void)ptr; return 0; }
 
-cudaError_t cudaMemGetInfo(size_t *free_mem, size_t *total_mem) {
+METAOPS_API(cudaError_t, cudaMemGetInfo, 2,
+    (size_t *free_mem, size_t *total_mem), (free_mem, total_mem)) {
     record_api_call("cudaMemGetInfo");
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
@@ -854,26 +852,30 @@ static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
     memcpy(dst, src, count);
 }
 
-cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
+METAOPS_API(cudaError_t, cudaMemcpy, 2,
+    (void *dst, const void *src, size_t count, int kind), (dst, src, count, kind)) {
     record_api_call("cudaMemcpy");
     smart_memcpy(dst, src, count, kind);
     return 0;
 }
 
-cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t count, int kind, cudaStream_t stream) {
+METAOPS_API(cudaError_t, cudaMemcpyAsync, 2,
+    (void *dst, const void *src, size_t count, int kind, cudaStream_t stream), (dst, src, count, kind, stream)) {
     record_api_call("cudaMemcpyAsync");
     (void)stream;
     smart_memcpy(dst, src, count, kind);
     return 0;
 }
 
-cudaError_t cudaMemcpyPeerAsync(void *dst, int dstDev, const void *src, int srcDev, size_t count, cudaStream_t stream) {
+METAOPS_API(cudaError_t, cudaMemcpyPeerAsync, 2,
+    (void *dst, int dstDev, const void *src, int srcDev, size_t count, cudaStream_t stream), (dst, dstDev, src, srcDev, count, stream)) {
     (void)dstDev; (void)srcDev; (void)stream;
     smart_memcpy(dst, src, count, 3);
     return 0;
 }
 
-cudaError_t cudaMemcpyToSymbol(const void *symbol, const void *src, size_t count, size_t offset, int kind) {
+METAOPS_API(cudaError_t, cudaMemcpyToSymbol, 2,
+    (const void *symbol, const void *src, size_t count, size_t offset, int kind), (symbol, src, count, offset, kind)) {
     (void)symbol; (void)src; (void)count; (void)offset; (void)kind;
     return 0;
 }
@@ -891,12 +893,14 @@ static cudaError_t cuda_memset_impl(void *devPtr, int value, size_t count) {
     return 0;
 }
 
-cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
+METAOPS_API(cudaError_t, cudaMemset, 2,
+    (void *devPtr, int value, size_t count), (devPtr, value, count)) {
     record_api_call("cudaMemset");
     return cuda_memset_impl(devPtr, value, count);
 }
 
-cudaError_t cudaMemsetAsync(void *devPtr, int value, size_t count, cudaStream_t stream) {
+METAOPS_API(cudaError_t, cudaMemsetAsync, 2,
+    (void *devPtr, int value, size_t count, cudaStream_t stream), (devPtr, value, count, stream)) {
     record_api_call("cudaMemsetAsync");
     (void)stream;
     return cuda_memset_impl(devPtr, value, count);
@@ -919,7 +923,8 @@ int metaops_cuda_is_host_accessible(const void *ptr, size_t nbytes) {
     return ok;
 }
 
-cudaError_t cudaPointerGetAttributes(void *attributes, const void *ptr) {
+METAOPS_API(cudaError_t, cudaPointerGetAttributes, 2,
+    (void *attributes, const void *ptr), (attributes, ptr)) {
     if (!attributes) return 1;
     ensure_init();
     memset(attributes, 0, 24);
@@ -936,37 +941,56 @@ cudaError_t cudaPointerGetAttributes(void *attributes, const void *ptr) {
     return 0;
 }
 
-cudaError_t cudaMemPoolGetAttribute(void *pool, int attr, void *value) { (void)pool; (void)attr; if (value) *(uint64_t *)value = 0; return 0; }
-cudaError_t cudaMemPoolSetAttribute(void *pool, int attr, void *value) { (void)pool; (void)attr; (void)value; return 0; }
-cudaError_t cudaMemPoolSetAccess(void *pool, const void *descList, size_t count) { (void)pool; (void)descList; (void)count; return 0; }
-cudaError_t cudaMemPoolTrimTo(void *pool, size_t minBytesToKeep) { (void)pool; (void)minBytesToKeep; return 0; }
+METAOPS_API(cudaError_t, cudaMemPoolGetAttribute, 2,
+    (void *pool, int attr, void *value), (pool, attr, value)) { (void)pool; (void)attr; if (value) *(uint64_t *)value = 0; return 0; }
+METAOPS_API(cudaError_t, cudaMemPoolSetAttribute, 2,
+    (void *pool, int attr, void *value), (pool, attr, value)) { (void)pool; (void)attr; (void)value; return 0; }
+METAOPS_API(cudaError_t, cudaMemPoolSetAccess, 2,
+    (void *pool, const void *descList, size_t count), (pool, descList, count)) { (void)pool; (void)descList; (void)count; return 0; }
+METAOPS_API(cudaError_t, cudaMemPoolTrimTo, 2,
+    (void *pool, size_t minBytesToKeep), (pool, minBytesToKeep)) { (void)pool; (void)minBytesToKeep; return 0; }
 
 /* IPC stubs */
-cudaError_t cudaIpcGetMemHandle(void *handle, void *devPtr) { if (handle) { memset(handle, 0, 64); memcpy(handle, &devPtr, sizeof(devPtr)); } return 0; }
-cudaError_t cudaIpcOpenMemHandle(void **devPtr, char handle[64], unsigned int flags) { (void)flags; if (devPtr) memcpy(devPtr, handle, sizeof(*devPtr)); return 0; }
-cudaError_t cudaIpcCloseMemHandle(void *devPtr) { (void)devPtr; return 0; }
-cudaError_t cudaIpcGetEventHandle(void *handle, cudaEvent_t event) { (void)event; if (handle) memset(handle, 0, 64); return 0; }
-cudaError_t cudaIpcOpenEventHandle(cudaEvent_t *event, char handle[64]) { (void)handle; if (event) *event = (cudaEvent_t)calloc(1, sizeof(MetaCudaEvent)); return 0; }
+METAOPS_API(cudaError_t, cudaIpcGetMemHandle, 2,
+    (void *handle, void *devPtr), (handle, devPtr)) { if (handle) { memset(handle, 0, 64); memcpy(handle, &devPtr, sizeof(devPtr)); } return 0; }
+METAOPS_API(cudaError_t, cudaIpcOpenMemHandle, 2,
+    (void **devPtr, char handle[64], unsigned int flags), (devPtr, handle, flags)) { (void)flags; if (devPtr) memcpy(devPtr, handle, sizeof(*devPtr)); return 0; }
+METAOPS_API(cudaError_t, cudaIpcCloseMemHandle, 2,
+    (void *devPtr), (devPtr)) { (void)devPtr; return 0; }
+METAOPS_API(cudaError_t, cudaIpcGetEventHandle, 2,
+    (void *handle, cudaEvent_t event), (handle, event)) { (void)event; if (handle) memset(handle, 0, 64); return 0; }
+METAOPS_API(cudaError_t, cudaIpcOpenEventHandle, 2,
+    (cudaEvent_t *event, char handle[64]), (event, handle)) { (void)handle; if (event) *event = (cudaEvent_t)calloc(1, sizeof(MetaCudaEvent)); return 0; }
 
 /* Streams, Events, Graphs */
-cudaError_t cudaStreamCreate(cudaStream_t *pStream) { if (pStream) *pStream = (cudaStream_t)malloc(8); return 0; }
-cudaError_t cudaStreamCreateWithFlags(cudaStream_t *pStream, unsigned int flags) { (void)flags; return cudaStreamCreate(pStream); }
-cudaError_t cudaStreamCreateWithPriority(cudaStream_t *pStream, unsigned int flags, int priority) { (void)flags; (void)priority; return cudaStreamCreate(pStream); }
-cudaError_t cudaStreamDestroy(cudaStream_t stream) { if (stream && (uintptr_t)stream > 0x1000) free(stream); return 0; }
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) { record_api_call("cudaStreamSynchronize"); (void)stream; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
-cudaError_t cudaStreamQuery(cudaStream_t stream) { (void)stream; return 0; }
-cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) { record_api_call("cudaStreamWaitEvent"); (void)stream; (void)event; (void)flags; return 0; }
-cudaError_t cudaStreamAddCallback(cudaStream_t stream, void (*cb)(cudaStream_t, cudaError_t, void *), void *userData, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaStreamCreate, 2,
+    (cudaStream_t *pStream), (pStream)) { if (pStream) *pStream = (cudaStream_t)malloc(8); return 0; }
+METAOPS_API(cudaError_t, cudaStreamCreateWithFlags, 2,
+    (cudaStream_t *pStream, unsigned int flags), (pStream, flags)) { (void)flags; return metaops_impl_cudaStreamCreate(pStream); }
+METAOPS_API(cudaError_t, cudaStreamCreateWithPriority, 2,
+    (cudaStream_t *pStream, unsigned int flags, int priority), (pStream, flags, priority)) { (void)flags; (void)priority; return metaops_impl_cudaStreamCreate(pStream); }
+METAOPS_API(cudaError_t, cudaStreamDestroy, 2,
+    (cudaStream_t stream), (stream)) { if (stream && (uintptr_t)stream > 0x1000) free(stream); return 0; }
+METAOPS_API(cudaError_t, cudaStreamSynchronize, 2,
+    (cudaStream_t stream), (stream)) { record_api_call("cudaStreamSynchronize"); (void)stream; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+METAOPS_API(cudaError_t, cudaStreamQuery, 2,
+    (cudaStream_t stream), (stream)) { (void)stream; return 0; }
+METAOPS_API(cudaError_t, cudaStreamWaitEvent, 2,
+    (cudaStream_t stream, cudaEvent_t event, unsigned int flags), (stream, event, flags)) { record_api_call("cudaStreamWaitEvent"); (void)stream; (void)event; (void)flags; return 0; }
+METAOPS_API(cudaError_t, cudaStreamAddCallback, 2,
+    (cudaStream_t stream, void (*cb)(cudaStream_t, cudaError_t, void *), void *userData, unsigned int flags), (stream, cb, userData, flags)) {
     (void)flags;
     if (cb) cb(stream, 0, userData);
     return 0;
 }
 
-cudaError_t cudaEventCreate(cudaEvent_t *event) {
+METAOPS_API(cudaError_t, cudaEventCreate, 2,
+    (cudaEvent_t *event), (event)) {
     if (event) *event = (cudaEvent_t)calloc(1, sizeof(MetaCudaEvent));
     return 0;
 }
-cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaEventCreateWithFlags, 2,
+    (cudaEvent_t *event, unsigned int flags), (event, flags)) {
     if (event) {
         MetaCudaEvent *ev = (MetaCudaEvent *)calloc(1, sizeof(MetaCudaEvent));
         if (ev) ev->flags = flags;
@@ -974,20 +998,26 @@ cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, unsigned int flags) {
     }
     return 0;
 }
-cudaError_t cudaEventDestroy(cudaEvent_t event) { free(event); return 0; }
-cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
+METAOPS_API(cudaError_t, cudaEventDestroy, 2,
+    (cudaEvent_t event), (event)) { free(event); return 0; }
+METAOPS_API(cudaError_t, cudaEventRecord, 2,
+    (cudaEvent_t event, cudaStream_t stream), (event, stream)) {
     record_api_call("cudaEventRecord");
     (void)stream;
     if (event) event->recorded_us = metaops_cuda_get_sim_us();
     return 0;
 }
-cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaEventRecordWithFlags, 2,
+    (cudaEvent_t event, cudaStream_t stream, unsigned int flags), (event, stream, flags)) {
     (void)flags;
-    return cudaEventRecord(event, stream);
+    return metaops_impl_cudaEventRecord(event, stream);
 }
-cudaError_t cudaEventSynchronize(cudaEvent_t event) { (void)event; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
-cudaError_t cudaEventQuery(cudaEvent_t event) { (void)event; return 0; }
-cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) {
+METAOPS_API(cudaError_t, cudaEventSynchronize, 2,
+    (cudaEvent_t event), (event)) { (void)event; ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+METAOPS_API(cudaError_t, cudaEventQuery, 2,
+    (cudaEvent_t event), (event)) { (void)event; return 0; }
+METAOPS_API(cudaError_t, cudaEventElapsedTime, 2,
+    (float *ms, cudaEvent_t start, cudaEvent_t end), (ms, start, end)) {
     record_api_call("cudaEventElapsedTime");
     if (!ms) return 1;
     if (!start || !end) { *ms = 0.0f; return 0; }
@@ -996,10 +1026,14 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) 
     return 0;
 }
 
-cudaError_t cudaStreamBeginCapture(cudaStream_t stream, int mode) { (void)stream; t_capture_mode = (mode ? mode : 1); return 0; }
-cudaError_t cudaStreamEndCapture(cudaStream_t stream, void **pGraph) { (void)stream; t_capture_mode = 0; if (pGraph) *pGraph = malloc(16); return 0; }
-cudaError_t cudaStreamIsCapturing(cudaStream_t stream, int *pCaptureStatus) { (void)stream; if (pCaptureStatus) *pCaptureStatus = t_capture_mode ? 1 : 0; return 0; }
-cudaError_t cudaStreamGetCaptureInfo_v2(cudaStream_t stream, int *status, unsigned long long *id, void **graph, const void **deps, size_t *numDeps) {
+METAOPS_API(cudaError_t, cudaStreamBeginCapture, 2,
+    (cudaStream_t stream, int mode), (stream, mode)) { (void)stream; t_capture_mode = (mode ? mode : 1); return 0; }
+METAOPS_API(cudaError_t, cudaStreamEndCapture, 2,
+    (cudaStream_t stream, void **pGraph), (stream, pGraph)) { (void)stream; t_capture_mode = 0; if (pGraph) *pGraph = malloc(16); return 0; }
+METAOPS_API(cudaError_t, cudaStreamIsCapturing, 2,
+    (cudaStream_t stream, int *pCaptureStatus), (stream, pCaptureStatus)) { (void)stream; if (pCaptureStatus) *pCaptureStatus = t_capture_mode ? 1 : 0; return 0; }
+METAOPS_API(cudaError_t, cudaStreamGetCaptureInfo_v2, 2,
+    (cudaStream_t stream, int *status, unsigned long long *id, void **graph, const void **deps, size_t *numDeps), (stream, status, id, graph, deps, numDeps)) {
     (void)stream;
     if (status) *status = t_capture_mode ? 1 : 0;
     if (id) *id = 1;
@@ -1008,16 +1042,39 @@ cudaError_t cudaStreamGetCaptureInfo_v2(cudaStream_t stream, int *status, unsign
     if (numDeps) *numDeps = 0;
     return 0;
 }
-cudaError_t cudaThreadExchangeStreamCaptureMode(int *mode) {
+METAOPS_API(cudaError_t, cudaThreadExchangeStreamCaptureMode, 2,
+    (int *mode), (mode)) {
     int prev = t_capture_mode;
     if (mode) { t_capture_mode = *mode; *mode = prev; }
     return 0;
 }
-cudaError_t cudaGraphInstantiateWithFlags(void **pGraphExec, void *graph, unsigned long long flags) { (void)graph; (void)flags; if (pGraphExec) *pGraphExec = malloc(16); return 0; }
-cudaError_t cudaGraphLaunch(void *graphExec, cudaStream_t stream) { (void)graphExec; (void)stream; return 0; }
-cudaError_t cudaGraphDestroy(void *graph) { free(graph); return 0; }
-cudaError_t cudaGraphExecDestroy(void *graphExec) { free(graphExec); return 0; }
-cudaError_t cudaGraphGetNodes(void *graph, void **nodes, size_t *numNodes) {
+/* CUDA 13 adds edge data to the unversioned capture query. */
+#if METAOPS_CUDA_VERSION >= 13000
+METAOPS_API(cudaError_t, cudaStreamGetCaptureInfo, 2,
+    (cudaStream_t stream, int *status, unsigned long long *id, void **graph,
+     const void **deps, const void **edge, size_t *numDeps),
+    (stream, status, id, graph, deps, edge, numDeps)) {
+    if (edge) *edge = NULL;
+    return metaops_impl_cudaStreamGetCaptureInfo_v2(stream, status, id, graph, deps, numDeps);
+}
+#else
+METAOPS_API(cudaError_t, cudaStreamGetCaptureInfo, 2,
+    (cudaStream_t stream, int *status, unsigned long long *id, void **graph,
+     const void **deps, size_t *numDeps),
+    (stream, status, id, graph, deps, numDeps)) {
+    return metaops_impl_cudaStreamGetCaptureInfo_v2(stream, status, id, graph, deps, numDeps);
+}
+#endif
+METAOPS_API(cudaError_t, cudaGraphInstantiateWithFlags, 2,
+    (void **pGraphExec, void *graph, unsigned long long flags), (pGraphExec, graph, flags)) { (void)graph; (void)flags; if (pGraphExec) *pGraphExec = malloc(16); return 0; }
+METAOPS_API(cudaError_t, cudaGraphLaunch, 2,
+    (void *graphExec, cudaStream_t stream), (graphExec, stream)) { (void)graphExec; (void)stream; return 0; }
+METAOPS_API(cudaError_t, cudaGraphDestroy, 2,
+    (void *graph), (graph)) { free(graph); return 0; }
+METAOPS_API(cudaError_t, cudaGraphExecDestroy, 2,
+    (void *graphExec), (graphExec)) { free(graphExec); return 0; }
+METAOPS_API(cudaError_t, cudaGraphGetNodes, 2,
+    (void *graph, void **nodes, size_t *numNodes), (graph, nodes, numNodes)) {
     (void)graph;
     if (nodes && numNodes && *numNodes >= 1) {
         nodes[0] = (void *)(uintptr_t)0x5001;
@@ -1027,13 +1084,15 @@ cudaError_t cudaGraphGetNodes(void *graph, void **nodes, size_t *numNodes) {
     }
     return 0;
 }
-cudaError_t cudaGraphNodeGetDependencies(void *node, void **pDeps, size_t *pNumDeps) { (void)node; (void)pDeps; if (pNumDeps) *pNumDeps = 0; return 0; }
-cudaError_t cudaGraphDebugDotPrint(void *graph, const char *path, unsigned int flags) { (void)graph; (void)path; (void)flags; return 0; }
+METAOPS_API(cudaError_t, cudaGraphNodeGetDependencies, 2,
+    (void *node, void **pDeps, size_t *pNumDeps), (node, pDeps, pNumDeps)) { (void)node; (void)pDeps; if (pNumDeps) *pNumDeps = 0; return 0; }
+METAOPS_API(cudaError_t, cudaGraphDebugDotPrint, 2,
+    (void *graph, const char *path, unsigned int flags), (graph, path, flags)) { (void)graph; (void)path; (void)flags; return 0; }
 
 /* Kernel name registry (hostFun / CUfunction -> mangled CUDA kernel name) */
 typedef struct KernelRegNode {
     const void *func;
-    char name[192];
+    char *name;
     struct KernelRegNode *next;
 } KernelRegNode;
 
@@ -1047,7 +1106,11 @@ static void register_kernel_name(const void *func, const char *name) {
     size_t h = ptr_hash(func) & (KERNEL_BUCKETS - 1);
     for (KernelRegNode *n = g_kernel_buckets[h]; n; n = n->next) {
         if (n->func == func) {
-            snprintf(n->name, sizeof(n->name), "%s", name);
+            /* Keep published strings alive for concurrent launch readers. */
+            if (strcmp(n->name, name) != 0) {
+                char *copy = strdup(name);
+                if (copy) n->name = copy;
+            }
             pthread_mutex_unlock(&g_state_mu);
             return;
         }
@@ -1055,7 +1118,8 @@ static void register_kernel_name(const void *func, const char *name) {
     KernelRegNode *node = (KernelRegNode *)malloc(sizeof(KernelRegNode));
     if (node) {
         node->func = func;
-        snprintf(node->name, sizeof(node->name), "%s", name);
+        node->name = strdup(name);
+        if (!node->name) { free(node); pthread_mutex_unlock(&g_state_mu); return; }
         node->next = g_kernel_buckets[h];
         g_kernel_buckets[h] = node;
     }
@@ -1120,6 +1184,8 @@ cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim, size_t *sh
     }
     return 0;
 }
+
+#include "metaops_control_kernels.h"
 
 static void record_kernel_launch(double est_us) {
     ensure_init();
@@ -1262,15 +1328,15 @@ static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_
     return launch_us + (threads * 4.0) / (bw_bytes_per_us * 0.65);
 }
 
-cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream) {
+METAOPS_API(cudaError_t, cudaLaunchKernel, 2,
+    (const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream), (func, gridDim, blockDim, args, sharedMem, stream)) {
     record_api_call("cudaLaunchKernel");
     (void)stream;
     ensure_init();
-    char kname_buf[192] = {0};
     pthread_mutex_lock(&g_state_mu);
-    const char *kn = lookup_kernel_name_locked(func);
-    if (kn && kn[0]) snprintf(kname_buf, sizeof(kname_buf), "%s", kn);
+    const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
+    emulate_control_kernel(kname_buf, args);
     double est_us = estimate_kernel_launch_us(kname_buf, gridDim, blockDim, sharedMem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernel name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
@@ -1281,7 +1347,8 @@ cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void
     return 0;
 }
 
-cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **args) {
+METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
+    (const void *config, const void *func, void **args), (config, func, args)) {
     record_api_call("cudaLaunchKernelExC");
     ensure_init();
     dim3 g = {1, 1, 1};
@@ -1293,11 +1360,10 @@ cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **arg
         memcpy(&b, (const unsigned char *)config + 12, sizeof(dim3));
         memcpy(&smem, (const unsigned char *)config + 24, sizeof(size_t));
     }
-    char kname_buf[192] = {0};
     pthread_mutex_lock(&g_state_mu);
-    const char *kn = lookup_kernel_name_locked(func);
-    if (kn && kn[0]) snprintf(kname_buf, sizeof(kname_buf), "%s", kn);
+    const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
+    emulate_control_kernel(kname_buf, args);
     double est_us = estimate_kernel_launch_us(kname_buf, g, b, smem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernelExC name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
@@ -1308,7 +1374,20 @@ cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **arg
     return 0;
 }
 
-cudaError_t cudaFuncGetAttributes(void *attr, const void *func) {
+/* CUDA 13 host stubs resolve a kernel handle before issuing a launch. This is
+ * one application launch, so forward through the one public logging boundary. */
+cudaError_t __cudaGetKernel(void **kernel, const void *func) {
+    if (!kernel || !func) return 1;
+    *kernel = (void *)func;
+    return 0;
+}
+cudaError_t __cudaLaunchKernel(const void *func, dim3 grid, dim3 block,
+                              void **args, size_t shared, cudaStream_t stream) {
+    return cudaLaunchKernel(func, grid, block, args, shared, stream);
+}
+
+METAOPS_API(cudaError_t, cudaFuncGetAttributes, 2,
+    (void *attr, const void *func), (attr, func)) {
     record_api_call("cudaFuncGetAttributes");
     (void)func;
     ensure_init();
@@ -1324,14 +1403,18 @@ cudaError_t cudaFuncGetAttributes(void *attr, const void *func) {
     return 0;
 }
 
-cudaError_t cudaFuncSetAttribute(const void *func, int attr, int value) { (void)func; (void)attr; (void)value; return 0; }
-cudaError_t cudaGetSymbolAddress(void **devPtr, const void *symbol) { (void)symbol; if (devPtr) *devPtr = (void *)symbol; return 0; }
-cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, const void *func, int blockSize, size_t dynSMem) {
+METAOPS_API(cudaError_t, cudaFuncSetAttribute, 2,
+    (const void *func, int attr, int value), (func, attr, value)) { (void)func; (void)attr; (void)value; return 0; }
+METAOPS_API(cudaError_t, cudaGetSymbolAddress, 2,
+    (void **devPtr, const void *symbol), (devPtr, symbol)) { (void)symbol; if (devPtr) *devPtr = (void *)symbol; return 0; }
+METAOPS_API(cudaError_t, cudaOccupancyMaxActiveBlocksPerMultiprocessor, 2,
+    (int *numBlocks, const void *func, int blockSize, size_t dynSMem), (numBlocks, func, blockSize, dynSMem)) {
     (void)func; (void)blockSize; (void)dynSMem;
     if (numBlocks) *numBlocks = 4;
     return 0;
 }
-cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, const void *func, int blockSize, size_t dynSMem, unsigned int flags) {
+METAOPS_API(cudaError_t, cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags, 2,
+    (int *numBlocks, const void *func, int blockSize, size_t dynSMem, unsigned int flags), (numBlocks, func, blockSize, dynSMem, flags)) {
     (void)func; (void)blockSize; (void)dynSMem; (void)flags;
     if (numBlocks) *numBlocks = 4;
     return 0;
@@ -1346,55 +1429,92 @@ typedef int CUdevice;
 typedef void *CUcontext;
 typedef uint64_t CUdeviceptr;
 
-CUresult cuInit(unsigned int Flags) { (void)Flags; ensure_init(); return 0; }
-CUresult cuDriverGetVersion(int *v) { if (v) *v = 12090; return 0; }
-CUresult cuDeviceGetCount(int *c) { ensure_init(); if (c) *c = g_num_gpus; return 0; }
-CUresult cuDeviceGet(CUdevice *dev, int ordinal) { if (dev) *dev = ordinal; return 0; }
-CUresult cuDeviceGetName(char *name, int len, CUdevice dev) { (void)dev; ensure_init(); if (name && len > 0) snprintf(name, (size_t)len, "%s", g_hw.device_name); return 0; }
-CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) { ensure_init(); if (pi) *pi = query_device_attr(attrib, dev); return 0; }
-CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) { (void)dev; ensure_init(); if (bytes) *bytes = g_hw.total_mem_bytes; return 0; }
-CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) { if (pctx) *pctx = (CUcontext)(uintptr_t)(0x2000 + (dev & 0xFF)); return 0; }
-CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { (void)dev; return 0; }
-CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) { (void)dev; return 0; }
-CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) { (void)dev; if (flags) *flags = 0; if (active) *active = 1; return 0; }
-CUresult cuCtxGetCurrent(CUcontext *pctx) { if (pctx) *pctx = (CUcontext)(uintptr_t)(0x2000 + t_current_device); return 0; }
-CUresult cuCtxSetCurrent(CUcontext ctx) { (void)ctx; return 0; }
-CUresult cuCtxGetDevice(CUdevice *dev) { if (dev) *dev = t_current_device; return 0; }
-CUresult cuCtxSynchronize(void) { return 0; }
-CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
-CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
+METAOPS_API(CUresult, cuInit, 1,
+    (unsigned int Flags), (Flags)) { (void)Flags; ensure_init(); return 0; }
+METAOPS_API(CUresult, cuDriverGetVersion, 1,
+    (int *v), (v)) { if (v) *v = METAOPS_CUDA_VERSION; return 0; }
+METAOPS_API(CUresult, cuGetExportTable, 1,
+    (const void **table, const void *uuid), (table, uuid)) {
+    (void)uuid;
+    if (!table) return 1;
+    *table = NULL;
+    return 801; /* CUDA_ERROR_NOT_SUPPORTED: never return a bogus success table. */
+}
+METAOPS_API(CUresult, cuDeviceGetCount, 1,
+    (int *c), (c)) { ensure_init(); if (c) *c = g_num_gpus; return 0; }
+METAOPS_API(CUresult, cuDeviceGet, 1,
+    (CUdevice *dev, int ordinal), (dev, ordinal)) { if (dev) *dev = ordinal; return 0; }
+METAOPS_API(CUresult, cuDeviceGetName, 1,
+    (char *name, int len, CUdevice dev), (name, len, dev)) { (void)dev; ensure_init(); if (name && len > 0) snprintf(name, (size_t)len, "%s", g_hw.device_name); return 0; }
+METAOPS_API(CUresult, cuDeviceGetAttribute, 1,
+    (int *pi, int attrib, CUdevice dev), (pi, attrib, dev)) { ensure_init(); if (pi) *pi = query_device_attr(attrib, dev); return 0; }
+METAOPS_API(CUresult, cuDeviceTotalMem_v2, 1,
+    (size_t *bytes, CUdevice dev), (bytes, dev)) { (void)dev; ensure_init(); if (bytes) *bytes = g_hw.total_mem_bytes; return 0; }
+METAOPS_API(CUresult, cuDevicePrimaryCtxRetain, 1,
+    (CUcontext *pctx, CUdevice dev), (pctx, dev)) { if (pctx) *pctx = (CUcontext)(uintptr_t)(0x2000 + (dev & 0xFF)); return 0; }
+METAOPS_API(CUresult, cuDevicePrimaryCtxRelease, 1,
+    (CUdevice dev), (dev)) { (void)dev; return 0; }
+METAOPS_API(CUresult, cuDevicePrimaryCtxRelease_v2, 1,
+    (CUdevice dev), (dev)) { (void)dev; return 0; }
+METAOPS_API(CUresult, cuDevicePrimaryCtxGetState, 1,
+    (CUdevice dev, unsigned int *flags, int *active), (dev, flags, active)) { (void)dev; if (flags) *flags = 0; if (active) *active = 1; return 0; }
+METAOPS_API(CUresult, cuCtxGetCurrent, 1,
+    (CUcontext *pctx), (pctx)) { if (pctx) *pctx = (CUcontext)(uintptr_t)(0x2000 + t_current_device); return 0; }
+METAOPS_API(CUresult, cuCtxSetCurrent, 1,
+    (CUcontext ctx), (ctx)) { (void)ctx; return 0; }
+METAOPS_API(CUresult, cuCtxGetDevice, 1,
+    (CUdevice *dev), (dev)) { if (dev) *dev = t_current_device; return 0; }
+METAOPS_API(CUresult, cuCtxSynchronize, 1,
+    (void), ()) { return 0; }
+METAOPS_API(CUresult, cuGetErrorString, 1,
+    (CUresult error, const char **pStr), (error, pStr)) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
+METAOPS_API(CUresult, cuGetErrorName, 1,
+    (CUresult error, const char **pStr), (error, pStr)) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
 
-CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+METAOPS_API(CUresult, cuMemAlloc_v2, 1,
+    (CUdeviceptr *dptr, size_t bytesize), (dptr, bytesize)) {
     void *p = vmem_alloc(bytesize, 0);
     if (dptr) *dptr = (CUdeviceptr)(uintptr_t)p;
     return p ? 0 : 2;
 }
-CUresult cuMemFree_v2(CUdeviceptr dptr) { vmem_free((void *)(uintptr_t)dptr); return 0; }
-CUresult cuMemGetInfo_v2(size_t *free_m, size_t *total_m) { return cudaMemGetInfo(free_m, total_m); }
-CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags) {
+METAOPS_API(CUresult, cuMemFree_v2, 1,
+    (CUdeviceptr dptr), (dptr)) { vmem_free((void *)(uintptr_t)dptr); return 0; }
+METAOPS_API(CUresult, cuMemGetInfo_v2, 1,
+    (size_t *free_m, size_t *total_m), (free_m, total_m)) { return metaops_impl_cudaMemGetInfo(free_m, total_m); }
+METAOPS_API(CUresult, cuMemAddressReserve, 1,
+    (CUdeviceptr *ptr, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags), (ptr, size, align, addr, flags)) {
     (void)align; (void)addr; (void)flags;
-    return cuMemAlloc_v2(ptr, size);
+    return metaops_impl_cuMemAlloc_v2(ptr, size);
 }
-CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) { (void)size; return cuMemFree_v2(ptr); }
-CUresult cuMemCreate(uint64_t *handle, size_t size, const void *prop, unsigned long long flags) {
+METAOPS_API(CUresult, cuMemAddressFree, 1,
+    (CUdeviceptr ptr, size_t size), (ptr, size)) { (void)size; return metaops_impl_cuMemFree_v2(ptr); }
+METAOPS_API(CUresult, cuMemCreate, 1,
+    (uint64_t *handle, size_t size, const void *prop, unsigned long long flags), (handle, size, prop, flags)) {
     (void)prop; (void)flags;
     if (handle) *handle = (uint64_t)(size ? size : 4096);
     return 0;
 }
-CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset, uint64_t handle, unsigned long long flags) {
+METAOPS_API(CUresult, cuMemMap, 1,
+    (CUdeviceptr ptr, size_t size, size_t offset, uint64_t handle, unsigned long long flags), (ptr, size, offset, handle, flags)) {
     (void)ptr; (void)size; (void)offset; (void)handle; (void)flags;
     return 0;
 }
-CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) { (void)ptr; (void)size; return 0; }
-CUresult cuMemRelease(uint64_t handle) { (void)handle; return 0; }
-CUresult cuMemRetainAllocationHandle(uint64_t *handle, void *addr) { (void)addr; if (handle) *handle = 1; return 0; }
-CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const void *desc, size_t count) { (void)ptr; (void)size; (void)desc; (void)count; return 0; }
-CUresult cuMemGetAllocationGranularity(size_t *granularity, const void *prop, int option) {
+METAOPS_API(CUresult, cuMemUnmap, 1,
+    (CUdeviceptr ptr, size_t size), (ptr, size)) { (void)ptr; (void)size; return 0; }
+METAOPS_API(CUresult, cuMemRelease, 1,
+    (uint64_t handle), (handle)) { (void)handle; return 0; }
+METAOPS_API(CUresult, cuMemRetainAllocationHandle, 1,
+    (uint64_t *handle, void *addr), (handle, addr)) { (void)addr; if (handle) *handle = 1; return 0; }
+METAOPS_API(CUresult, cuMemSetAccess, 1,
+    (CUdeviceptr ptr, size_t size, const void *desc, size_t count), (ptr, size, desc, count)) { (void)ptr; (void)size; (void)desc; (void)count; return 0; }
+METAOPS_API(CUresult, cuMemGetAllocationGranularity, 1,
+    (size_t *granularity, const void *prop, int option), (granularity, prop, option)) {
     (void)prop; (void)option;
     if (granularity) *granularity = 2ULL * 1024ULL * 1024ULL;
     return 0;
 }
-CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr) {
+METAOPS_API(CUresult, cuMemGetAddressRange_v2, 1,
+    (CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr), (pbase, psize, dptr)) {
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
     VAlloc *a = find_alloc_containing_locked((const void *)(uintptr_t)dptr);
@@ -1403,27 +1523,34 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize, CUdeviceptr 
     pthread_mutex_unlock(&g_state_mu);
     return 0;
 }
-CUresult cuPointerGetAttribute(void *data, int attribute, CUdeviceptr ptr) {
+METAOPS_API(CUresult, cuPointerGetAttribute, 1,
+    (void *data, int attribute, CUdeviceptr ptr), (data, attribute, ptr)) {
     (void)attribute; (void)ptr;
     if (data) *(int *)data = 2; /* CU_MEMORYTYPE_DEVICE */
     return 0;
 }
-CUresult cuModuleLoad(void **module, const char *fname) {
+METAOPS_API(CUresult, cuModuleLoad, 1,
+    (void **module, const char *fname), (module, fname)) {
     (void)fname;
     if (module) *module = malloc(8);
     return 0;
 }
-CUresult cuModuleLoadData(void **module, const void *image) { (void)image; if (module) *module = malloc(8); return 0; }
-CUresult cuModuleLoadDataEx(void **module, const void *image, unsigned int n, void *opts, void **vals) { (void)n; (void)opts; (void)vals; return cuModuleLoadData(module, image); }
-CUresult cuModuleUnload(void *hmod) { free(hmod); return 0; }
-CUresult cuModuleGetFunction(void **hfunc, void *hmod, const char *name) {
+METAOPS_API(CUresult, cuModuleLoadData, 1,
+    (void **module, const void *image), (module, image)) { (void)image; if (module) *module = malloc(8); return 0; }
+METAOPS_API(CUresult, cuModuleLoadDataEx, 1,
+    (void **module, const void *image, unsigned int n, void *opts, void **vals), (module, image, n, opts, vals)) { (void)n; (void)opts; (void)vals; return metaops_impl_cuModuleLoadData(module, image); }
+METAOPS_API(CUresult, cuModuleUnload, 1,
+    (void *hmod), (hmod)) { free(hmod); return 0; }
+METAOPS_API(CUresult, cuModuleGetFunction, 1,
+    (void **hfunc, void *hmod, const char *name), (hfunc, hmod, name)) {
     (void)hmod;
     void *fn = calloc(1, 8);
     if (fn && name) register_kernel_name(fn, name);
     if (hfunc) *hfunc = fn;
     return 0;
 }
-CUresult cuFuncGetAttribute(int *pi, int attrib, void *hfunc) {
+METAOPS_API(CUresult, cuFuncGetAttribute, 1,
+    (int *pi, int attrib, void *hfunc), (pi, attrib, hfunc)) {
     (void)hfunc;
     if (!pi) return 1;
     switch (attrib) {
@@ -1439,42 +1566,50 @@ CUresult cuFuncGetAttribute(int *pi, int attrib, void *hfunc) {
     }
     return 0;
 }
-CUresult cuFuncSetAttribute(void *hfunc, int attrib, int value) { (void)hfunc; (void)attrib; (void)value; return 0; }
-CUresult cuFuncSetCacheConfig(void *hfunc, int config) { (void)hfunc; (void)config; return 0; }
-CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, void *func, int blockSize, size_t dynSMem) {
+METAOPS_API(CUresult, cuFuncSetAttribute, 1,
+    (void *hfunc, int attrib, int value), (hfunc, attrib, value)) { (void)hfunc; (void)attrib; (void)value; return 0; }
+METAOPS_API(CUresult, cuFuncSetCacheConfig, 1,
+    (void *hfunc, int config), (hfunc, config)) { (void)hfunc; (void)config; return 0; }
+METAOPS_API(CUresult, cuOccupancyMaxActiveBlocksPerMultiprocessor, 1,
+    (int *numBlocks, void *func, int blockSize, size_t dynSMem), (numBlocks, func, blockSize, dynSMem)) {
     (void)func; (void)blockSize; (void)dynSMem;
     if (numBlocks) *numBlocks = 4;
     return 0;
 }
-CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, void *func, int blockSize, size_t dynSMem, unsigned int flags) {
+METAOPS_API(CUresult, cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags, 1,
+    (int *numBlocks, void *func, int blockSize, size_t dynSMem, unsigned int flags), (numBlocks, func, blockSize, dynSMem, flags)) {
     (void)func; (void)blockSize; (void)dynSMem; (void)flags;
     if (numBlocks) *numBlocks = 4;
     return 0;
 }
-CUresult cuLaunchKernel(void *f, unsigned int gx, unsigned int gy, unsigned int gz,
+METAOPS_API(CUresult, cuLaunchKernel, 1,
+    (void *f, unsigned int gx, unsigned int gy, unsigned int gz,
                         unsigned int bx, unsigned int by, unsigned int bz,
-                        unsigned int shared, void *stream, void **params, void **extra) {
+                        unsigned int shared, void *stream, void **params, void **extra), (f, gx, gy, gz, bx, by, bz, shared, stream, params, extra)) {
     (void)extra;
     dim3 g = {gx, gy, gz}, b = {bx, by, bz};
-    return cudaLaunchKernel(f, g, b, params, shared, stream);
+    return metaops_impl_cudaLaunchKernel(f, g, b, params, shared, stream);
 }
-CUresult cuLaunchCooperativeKernel(void *f, unsigned int gx, unsigned int gy, unsigned int gz,
+METAOPS_API(CUresult, cuLaunchCooperativeKernel, 1,
+    (void *f, unsigned int gx, unsigned int gy, unsigned int gz,
                                    unsigned int bx, unsigned int by, unsigned int bz,
-                                   unsigned int shared, void *stream, void **params) {
+                                   unsigned int shared, void *stream, void **params), (f, gx, gy, gz, bx, by, bz, shared, stream, params)) {
     dim3 g = {gx, gy, gz}, b = {bx, by, bz};
-    return cudaLaunchKernel(f, g, b, params, shared, stream);
+    return metaops_impl_cudaLaunchKernel(f, g, b, params, shared, stream);
 }
-CUresult cuLaunchKernelEx(const void *config, void *f, void **params, void **extra) {
+METAOPS_API(CUresult, cuLaunchKernelEx, 1,
+    (const void *config, void *f, void **params, void **extra), (config, f, params, extra)) {
     (void)config; (void)f; (void)params; (void)extra;
     record_api_call("cuLaunchKernelEx");
     record_kernel_launch(6.0);
     return 0;
 }
-CUresult cuTensorMapEncodeTiled(
+METAOPS_API(CUresult, cuTensorMapEncodeTiled, 1,
+    (
     void *tensorMap, int tensorDataType, uint32_t tensorRank, void *globalAddress,
     const uint64_t *globalDim, const uint64_t *globalStrides, const uint32_t *boxDim,
     const uint32_t *elementStrides, int interleave, int swizzle, int l2Promotion, int oobFill
-) {
+), (tensorMap, tensorDataType, tensorRank, globalAddress, globalDim, globalStrides, boxDim, elementStrides, interleave, swizzle, l2Promotion, oobFill)) {
     (void)globalAddress; (void)globalStrides; (void)boxDim; (void)elementStrides;
     (void)interleave; (void)swizzle; (void)l2Promotion; (void)oobFill;
     if (tensorMap) memset(tensorMap, 0, 128);
@@ -1497,12 +1632,13 @@ CUresult cuTensorMapEncodeTiled(
     }
     return 0;
 }
-CUresult cuTensorMapEncodeIm2col(
+METAOPS_API(CUresult, cuTensorMapEncodeIm2col, 1,
+    (
     void *tensorMap, int tensorDataType, uint32_t tensorRank, void *globalAddress,
     const uint64_t *globalDim, const uint64_t *globalStrides, const int *pixelBoxLowerCorner,
     const int *pixelBoxUpperCorner, uint32_t channelsPerPixel, uint32_t pixelsPerColumn,
     const uint32_t *elementStrides, int interleave, int swizzle, int l2Promotion, int oobFill
-) {
+), (tensorMap, tensorDataType, tensorRank, globalAddress, globalDim, globalStrides, pixelBoxLowerCorner, pixelBoxUpperCorner, channelsPerPixel, pixelsPerColumn, elementStrides, interleave, swizzle, l2Promotion, oobFill)) {
     (void)tensorDataType; (void)tensorRank; (void)globalAddress;
     (void)globalDim; (void)globalStrides; (void)pixelBoxLowerCorner; (void)pixelBoxUpperCorner;
     (void)channelsPerPixel; (void)pixelsPerColumn; (void)elementStrides;
@@ -1510,12 +1646,18 @@ CUresult cuTensorMapEncodeIm2col(
     if (tensorMap) memset(tensorMap, 0, 128);
     return 0;
 }
-CUresult cuTensorMapReplaceAddress(void *tensorMap, void *globalAddress) {
+METAOPS_API(CUresult, cuTensorMapReplaceAddress, 1,
+    (void *tensorMap, void *globalAddress), (tensorMap, globalAddress)) {
     (void)tensorMap; (void)globalAddress;
     return 0;
 }
 
-static int dummy_driver_ok(void) { return 0; }
+/* Compatibility fallback: count invocation separately from symbol probing.
+ * It is not a successfully implemented CUDA API and must not silently succeed. */
+static int unsupported_driver_call(void) {
+    metaops_nvtx_unsupported_call();
+    return 801; /* CUDA_ERROR_NOT_SUPPORTED */
+}
 
 static void *lookup_driver_symbol(const char *sym) {
     if (!sym) return NULL;
@@ -1525,17 +1667,17 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuDeviceGet") == 0) return (void *)cuDeviceGet;
     if (strcmp(sym, "cuDeviceGetName") == 0) return (void *)cuDeviceGetName;
     if (strcmp(sym, "cuDeviceGetAttribute") == 0) return (void *)cuDeviceGetAttribute;
-    if (strncmp(sym, "cuDeviceTotalMem", 16) == 0) return (void *)cuDeviceTotalMem_v2;
+    if ((strcmp(sym, "cuDeviceTotalMem") == 0 || strcmp(sym, "cuDeviceTotalMem_v2") == 0)) return (void *)cuDeviceTotalMem_v2;
     if (strcmp(sym, "cuDevicePrimaryCtxRetain") == 0) return (void *)cuDevicePrimaryCtxRetain;
-    if (strncmp(sym, "cuDevicePrimaryCtxRelease", 25) == 0) return (void *)cuDevicePrimaryCtxRelease_v2;
+    if ((strcmp(sym, "cuDevicePrimaryCtxRelease") == 0 || strcmp(sym, "cuDevicePrimaryCtxRelease_v2") == 0)) return (void *)cuDevicePrimaryCtxRelease_v2;
     if (strcmp(sym, "cuDevicePrimaryCtxGetState") == 0) return (void *)cuDevicePrimaryCtxGetState;
     if (strcmp(sym, "cuCtxGetCurrent") == 0) return (void *)cuCtxGetCurrent;
     if (strcmp(sym, "cuCtxSetCurrent") == 0) return (void *)cuCtxSetCurrent;
     if (strcmp(sym, "cuCtxGetDevice") == 0) return (void *)cuCtxGetDevice;
     if (strcmp(sym, "cuCtxSynchronize") == 0) return (void *)cuCtxSynchronize;
-    if (strncmp(sym, "cuMemAlloc", 10) == 0) return (void *)cuMemAlloc_v2;
-    if (strncmp(sym, "cuMemFree", 9) == 0) return (void *)cuMemFree_v2;
-    if (strncmp(sym, "cuMemGetInfo", 12) == 0) return (void *)cuMemGetInfo_v2;
+    if ((strcmp(sym, "cuMemAlloc") == 0 || strcmp(sym, "cuMemAlloc_v2") == 0)) return (void *)cuMemAlloc_v2;
+    if ((strcmp(sym, "cuMemFree") == 0 || strcmp(sym, "cuMemFree_v2") == 0)) return (void *)cuMemFree_v2;
+    if ((strcmp(sym, "cuMemGetInfo") == 0 || strcmp(sym, "cuMemGetInfo_v2") == 0)) return (void *)cuMemGetInfo_v2;
     if (strcmp(sym, "cuMemAddressReserve") == 0) return (void *)cuMemAddressReserve;
     if (strcmp(sym, "cuMemAddressFree") == 0) return (void *)cuMemAddressFree;
     if (strcmp(sym, "cuMemCreate") == 0) return (void *)cuMemCreate;
@@ -1545,7 +1687,7 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuMemRetainAllocationHandle") == 0) return (void *)cuMemRetainAllocationHandle;
     if (strcmp(sym, "cuMemSetAccess") == 0) return (void *)cuMemSetAccess;
     if (strcmp(sym, "cuMemGetAllocationGranularity") == 0) return (void *)cuMemGetAllocationGranularity;
-    if (strncmp(sym, "cuMemGetAddressRange", 20) == 0) return (void *)cuMemGetAddressRange_v2;
+    if ((strcmp(sym, "cuMemGetAddressRange") == 0 || strcmp(sym, "cuMemGetAddressRange_v2") == 0)) return (void *)cuMemGetAddressRange_v2;
     if (strcmp(sym, "cuPointerGetAttribute") == 0) return (void *)cuPointerGetAttribute;
     if (strcmp(sym, "cuModuleLoad") == 0) return (void *)cuModuleLoad;
     if (strcmp(sym, "cuModuleLoadData") == 0) return (void *)cuModuleLoadData;
@@ -1565,31 +1707,36 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuTensorMapReplaceAddress") == 0) return (void *)cuTensorMapReplaceAddress;
     if (strcmp(sym, "cuGetErrorString") == 0) return (void *)cuGetErrorString;
     if (strcmp(sym, "cuGetErrorName") == 0) return (void *)cuGetErrorName;
-    /* Safe no-op fallback for auxiliary driver queries */
-    return (void *)dummy_driver_ok;
+    /* A symbol probe alone does not prove a missing executed call. */
+    metaops_nvtx_unresolved_symbol(sym);
+    return (void *)unsupported_driver_call;
 }
 
-CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags) {
+METAOPS_API(CUresult, cuGetProcAddress, 1,
+    (const char *symbol, void **pfn, int cudaVersion, uint64_t flags), (symbol, pfn, cudaVersion, flags)) {
     (void)cudaVersion; (void)flags;
     if (pfn) *pfn = lookup_driver_symbol(symbol);
     return 0;
 }
 
-CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus) {
+METAOPS_API(CUresult, cuGetProcAddress_v2, 1,
+    (const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus), (symbol, pfn, cudaVersion, flags, symbolStatus)) {
     (void)cudaVersion; (void)flags;
     if (pfn) *pfn = lookup_driver_symbol(symbol);
     if (symbolStatus) *symbolStatus = 0; /* CU_GET_PROC_ADDRESS_SUCCESS */
     return 0;
 }
 
-cudaError_t cudaGetDriverEntryPoint(const char *symbol, void **funcPtr, unsigned long long flags, int *driverStatus) {
+METAOPS_API(cudaError_t, cudaGetDriverEntryPoint, 2,
+    (const char *symbol, void **funcPtr, unsigned long long flags, int *driverStatus), (symbol, funcPtr, flags, driverStatus)) {
     (void)flags;
     if (funcPtr) *funcPtr = lookup_driver_symbol(symbol);
     if (driverStatus) *driverStatus = 0;
     return 0;
 }
 
-cudaError_t cudaGetDriverEntryPointByVersion(const char *symbol, void **funcPtr, unsigned int cudaVersion, unsigned long long flags, int *status) {
+METAOPS_API(cudaError_t, cudaGetDriverEntryPointByVersion, 2,
+    (const char *symbol, void **funcPtr, unsigned int cudaVersion, unsigned long long flags, int *status), (symbol, funcPtr, cudaVersion, flags, status)) {
     (void)cudaVersion; (void)flags;
     if (funcPtr) *funcPtr = lookup_driver_symbol(symbol);
     if (status) *status = 0;
@@ -1640,32 +1787,42 @@ static void record_cublas_gemm(int64_t m, int64_t n, int64_t k, int64_t batch, i
     pthread_mutex_unlock(&g_state_mu);
 }
 
-cublasStatus_t cublasCreate_v2(void **handle) { if (handle) *handle = malloc(16); return 0; }
-cublasStatus_t cublasDestroy_v2(void *handle) { free(handle); return 0; }
-cublasStatus_t cublasSetStream_v2(void *h, cudaStream_t s) { (void)h; (void)s; return 0; }
-cublasStatus_t cublasSetWorkspace_v2(void *h, void *w, size_t sz) { (void)h; (void)w; (void)sz; return 0; }
-cublasStatus_t cublasSetMathMode(void *h, int mode) { (void)h; (void)mode; return 0; }
-cublasStatus_t cublasGetMathMode(void *h, int *mode) { (void)h; if (mode) *mode = 0; return 0; }
-cublasStatus_t cublasSetPointerMode_v2(void *h, int mode) { (void)h; (void)mode; return 0; }
-cublasStatus_t cublasGetPointerMode_v2(void *h, int *mode) { (void)h; if (mode) *mode = 0; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasCreate_v2,
+    (void **handle), (handle)) { if (handle) *handle = malloc(16); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasDestroy_v2,
+    (void *handle), (handle)) { free(handle); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasSetStream_v2,
+    (void *h, cudaStream_t s), (h, s)) { (void)h; (void)s; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasSetWorkspace_v2,
+    (void *h, void *w, size_t sz), (h, w, sz)) { (void)h; (void)w; (void)sz; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasSetMathMode,
+    (void *h, int mode), (h, mode)) { (void)h; (void)mode; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasGetMathMode,
+    (void *h, int *mode), (h, mode)) { (void)h; if (mode) *mode = 0; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasSetPointerMode_v2,
+    (void *h, int mode), (h, mode)) { (void)h; (void)mode; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasGetPointerMode_v2,
+    (void *h, int *mode), (h, mode)) { (void)h; if (mode) *mode = 0; return 0; }
 const char *cublasGetStatusString(cublasStatus_t s) { return s == 0 ? "CUBLAS_STATUS_SUCCESS" : "CUBLAS_STATUS_ERROR"; }
 
-cublasStatus_t cublasGemmEx(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasGemmEx,
+    (void *h, int ta, int tb, int m, int n, int k,
                             const void *alpha, const void *A, int Atype, int lda,
                             const void *B, int Btype, int ldb,
                             const void *beta, void *C, int Ctype, int ldc,
-                            int computeType, int algo) {
+                            int computeType, int algo), (h, ta, tb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo)) {
     (void)h; (void)ta; (void)tb; (void)alpha; (void)A; (void)lda;
     (void)B; (void)Btype; (void)ldb; (void)beta; (void)C; (void)Ctype; (void)ldc; (void)computeType; (void)algo;
     record_cublas_gemm(m, n, k, 1, Atype);
     return 0;
 }
 
-cublasStatus_t cublasGemmStridedBatchedEx(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasGemmStridedBatchedEx,
+    (void *h, int ta, int tb, int m, int n, int k,
                                           const void *alpha, const void *A, int Atype, int lda, long long strideA,
                                           const void *B, int Btype, int ldb, long long strideB,
                                           const void *beta, void *C, int Ctype, int ldc, long long strideC,
-                                          int batchCount, int computeType, int algo) {
+                                          int batchCount, int computeType, int algo), (h, ta, tb, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB, beta, C, Ctype, ldc, strideC, batchCount, computeType, algo)) {
     (void)h; (void)ta; (void)tb; (void)alpha; (void)A; (void)lda; (void)strideA;
     (void)B; (void)Btype; (void)ldb; (void)strideB; (void)beta; (void)C; (void)Ctype; (void)ldc; (void)strideC;
     (void)computeType; (void)algo;
@@ -1673,54 +1830,63 @@ cublasStatus_t cublasGemmStridedBatchedEx(void *h, int ta, int tb, int m, int n,
     return 0;
 }
 
-cublasStatus_t cublasHgemm(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasHgemm,
+    (void *h, int ta, int tb, int m, int n, int k,
                            const void *al, const void *A, int lda, const void *B, int ldb,
-                           const void *be, void *C, int ldc) {
+                           const void *be, void *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
     record_cublas_gemm(m, n, k, 1, 2);
     return 0;
 }
 
-cublasStatus_t cublasSgemm_v2(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasSgemm_v2,
+    (void *h, int ta, int tb, int m, int n, int k,
                               const float *al, const float *A, int lda, const float *B, int ldb,
-                              const float *be, float *C, int ldc) {
+                              const float *be, float *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
     record_cublas_gemm(m, n, k, 1, 0);
     return 0;
 }
 
-cublasStatus_t cublasSgemmEx(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasSgemmEx,
+    (void *h, int ta, int tb, int m, int n, int k,
                              const float *al, const void *A, int Atype, int lda,
                              const void *B, int Btype, int ldb,
-                             const float *be, void *C, int Ctype, int ldc) {
+                             const float *be, void *C, int Ctype, int ldc), (h, ta, tb, m, n, k, al, A, Atype, lda, B, Btype, ldb, be, C, Ctype, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)Btype; (void)ldb; (void)be; (void)C; (void)Ctype; (void)ldc;
     record_cublas_gemm(m, n, k, 1, Atype);
     return 0;
 }
 
-cublasStatus_t cublasSgemmStridedBatched(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasSgemmStridedBatched,
+    (void *h, int ta, int tb, int m, int n, int k,
                                          const float *al, const float *A, int lda, long long sA,
                                          const float *B, int ldb, long long sB,
-                                         const float *be, float *C, int ldc, long long sC, int batch) {
+                                         const float *be, float *C, int ldc, long long sC, int batch), (h, ta, tb, m, n, k, al, A, lda, sA, B, ldb, sB, be, C, ldc, sC, batch)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)sA; (void)B; (void)ldb; (void)sB; (void)be; (void)C; (void)ldc; (void)sC;
     record_cublas_gemm(m, n, k, batch, 0);
     return 0;
 }
 
-cublasStatus_t cublasDgemm_v2(void *h, int ta, int tb, int m, int n, int k,
+METAOPS_LIBRARY(cublasStatus_t, cublasDgemm_v2,
+    (void *h, int ta, int tb, int m, int n, int k,
                               const double *al, const double *A, int lda, const double *B, int ldb,
-                              const double *be, double *C, int ldc) {
+                              const double *be, double *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
     record_cublas_gemm(m, n, k, 1, 1);
     return 0;
 }
 
 /* cuBLASLt */
-size_t cublasLtGetVersion(void) { return 120900; }
-cublasStatus_t cublasLtCreate(void **h) { if (h) *h = malloc(16); return 0; }
-cublasStatus_t cublasLtDestroy(void *h) { free(h); return 0; }
+METAOPS_LIBRARY(size_t, cublasLtGetVersion,
+    (void), ()) { return 120900; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtCreate,
+    (void **h), (h)) { if (h) *h = malloc(16); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtDestroy,
+    (void *h), (h)) { free(h); return 0; }
 
-cublasStatus_t cublasLtMatrixLayoutCreate(void **layout, int type, uint64_t rows, uint64_t cols, int64_t ld) {
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatrixLayoutCreate,
+    (void **layout, int type, uint64_t rows, uint64_t cols, int64_t ld), (layout, type, rows, cols, ld)) {
     MetaLtLayout *l = (MetaLtLayout *)calloc(1, sizeof(MetaLtLayout));
     if (!l) return 1;
     l->cuda_dtype = type;
@@ -1732,15 +1898,18 @@ cublasStatus_t cublasLtMatrixLayoutCreate(void **layout, int type, uint64_t rows
     return 0;
 }
 
-cublasStatus_t cublasLtMatrixLayoutDestroy(void *layout) { free(layout); return 0; }
-cublasStatus_t cublasLtMatrixLayoutSetAttribute(void *layout, int attr, const void *buf, size_t sizeInBytes) {
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatrixLayoutDestroy,
+    (void *layout), (layout)) { free(layout); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatrixLayoutSetAttribute,
+    (void *layout, int attr, const void *buf, size_t sizeInBytes), (layout, attr, buf, sizeInBytes)) {
     if (layout && buf && attr == 5 && sizeInBytes >= sizeof(int)) { /* CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5 */
         ((MetaLtLayout *)layout)->batch_count = *(const int *)buf;
     }
     return 0;
 }
 
-cublasStatus_t cublasLtMatmulDescCreate(void **desc, int computeType, int scaleType) {
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulDescCreate,
+    (void **desc, int computeType, int scaleType), (desc, computeType, scaleType)) {
     MetaLtMatmulDesc *d = (MetaLtMatmulDesc *)calloc(1, sizeof(MetaLtMatmulDesc));
     if (!d) return 1;
     d->compute_type = computeType;
@@ -1749,8 +1918,10 @@ cublasStatus_t cublasLtMatmulDescCreate(void **desc, int computeType, int scaleT
     return 0;
 }
 
-cublasStatus_t cublasLtMatmulDescDestroy(void *desc) { free(desc); return 0; }
-cublasStatus_t cublasLtMatmulDescSetAttribute(void *desc, int attr, const void *buf, size_t sizeInBytes) {
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulDescDestroy,
+    (void *desc), (desc)) { free(desc); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulDescSetAttribute,
+    (void *desc, int attr, const void *buf, size_t sizeInBytes), (desc, attr, buf, sizeInBytes)) {
     if (desc && buf && sizeInBytes >= sizeof(int)) {
         MetaLtMatmulDesc *d = (MetaLtMatmulDesc *)desc;
         if (attr == 3) d->transa = *(const int *)buf; /* CUBLASLT_MATMUL_DESC_TRANSA */
@@ -1759,13 +1930,17 @@ cublasStatus_t cublasLtMatmulDescSetAttribute(void *desc, int attr, const void *
     return 0;
 }
 
-cublasStatus_t cublasLtMatmulPreferenceCreate(void **pref) { if (pref) *pref = malloc(16); return 0; }
-cublasStatus_t cublasLtMatmulPreferenceDestroy(void *pref) { free(pref); return 0; }
-cublasStatus_t cublasLtMatmulPreferenceSetAttribute(void *pref, int attr, const void *buf, size_t sz) { (void)pref; (void)attr; (void)buf; (void)sz; return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceCreate,
+    (void **pref), (pref)) { if (pref) *pref = malloc(16); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceDestroy,
+    (void *pref), (pref)) { free(pref); return 0; }
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceSetAttribute,
+    (void *pref, int attr, const void *buf, size_t sz), (pref, attr, buf, sz)) { (void)pref; (void)attr; (void)buf; (void)sz; return 0; }
 
-cublasStatus_t cublasLtMatmulAlgoGetHeuristic(void *lightHandle, void *opDesc, void *Adesc, void *Bdesc,
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoGetHeuristic,
+    (void *lightHandle, void *opDesc, void *Adesc, void *Bdesc,
                                               void *Cdesc, void *Ddesc, void *pref, int requestedAlgoCount,
-                                              void *heuristicResultsArray, int *returnAlgoCount) {
+                                              void *heuristicResultsArray, int *returnAlgoCount), (lightHandle, opDesc, Adesc, Bdesc, Cdesc, Ddesc, pref, requestedAlgoCount, heuristicResultsArray, returnAlgoCount)) {
     (void)lightHandle; (void)opDesc; (void)Adesc; (void)Bdesc; (void)Cdesc; (void)Ddesc; (void)pref;
     if (heuristicResultsArray && requestedAlgoCount > 0) {
         /* sizeof(cublasLtMatmulHeuristicResult_t) == 96 bytes; zeroing sets state=0 (SUCCESS), workspaceSize=0 */
@@ -1775,12 +1950,13 @@ cublasStatus_t cublasLtMatmulAlgoGetHeuristic(void *lightHandle, void *opDesc, v
     return 0;
 }
 
-cublasStatus_t cublasLtMatmul(void *lightHandle, void *computeDesc,
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmul,
+    (void *lightHandle, void *computeDesc,
                               const void *alpha, const void *A, void *Adesc,
                               const void *B, void *Bdesc, const void *beta,
                               const void *C, void *Cdesc, void *D, void *Ddesc,
                               const void *algo, void *workspace, size_t workspaceSizeInBytes,
-                              cudaStream_t stream) {
+                              cudaStream_t stream), (lightHandle, computeDesc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc, algo, workspace, workspaceSizeInBytes, stream)) {
     (void)lightHandle; (void)alpha; (void)A; (void)B; (void)beta; (void)C; (void)Cdesc; (void)D;
     (void)algo; (void)workspace; (void)workspaceSizeInBytes; (void)stream;
     MetaLtLayout *la = (MetaLtLayout *)Adesc;
@@ -2273,10 +2449,12 @@ static void record_nccl_op(ncclComm_t comm, size_t count, int dt, int is_allredu
     pthread_mutex_unlock(&g_state_mu);
 }
 
-ncclResult_t ncclGetVersion(int *version) { record_api_call("ncclGetVersion"); if (version) *version = 22304; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclGetVersion,
+    (int *version), (version)) { record_api_call("ncclGetVersion"); if (version) *version = 22304; return 0; }
 const char *ncclGetErrorString(ncclResult_t r) { return r == 0 ? "ncclSuccess" : "ncclError"; }
 const char *ncclGetLastError(ncclComm_t comm) { (void)comm; return ""; }
-ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId) {
+METAOPS_LIBRARY(ncclResult_t, ncclGetUniqueId,
+    (ncclUniqueId *uniqueId), (uniqueId)) {
     record_api_call("ncclGetUniqueId");
     ensure_init();
     if (uniqueId) {
@@ -2298,7 +2476,8 @@ ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId) {
     }
     return 0;
 }
-ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommInitRank,
+    (ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank), (comm, nranks, commId, rank)) {
     record_api_call("ncclCommInitRank");
     ensure_init();
     MetaNcclComm *c = (MetaNcclComm *)calloc(1, sizeof(MetaNcclComm));
@@ -2321,12 +2500,14 @@ ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId,
     if (comm) *comm = c;
     return 0;
 }
-ncclResult_t ncclCommInitRankConfig(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank, void *cfg) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommInitRankConfig,
+    (ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank, void *cfg), (comm, nranks, commId, rank, cfg)) {
     record_api_call("ncclCommInitRankConfig");
     (void)cfg;
     return ncclCommInitRank(comm, nranks, commId, rank);
 }
-ncclResult_t ncclCommInitRankScalable(ncclComm_t *comm, int nranks, int myrank, int nId, ncclUniqueId *commIds, void *cfg) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommInitRankScalable,
+    (ncclComm_t *comm, int nranks, int myrank, int nId, ncclUniqueId *commIds, void *cfg), (comm, nranks, myrank, nId, commIds, cfg)) {
     record_api_call("ncclCommInitRankScalable");
     (void)cfg;
     ncclUniqueId id;
@@ -2334,7 +2515,8 @@ ncclResult_t ncclCommInitRankScalable(ncclComm_t *comm, int nranks, int myrank, 
     if (nId > 0 && commIds) id = commIds[0];
     return ncclCommInitRank(comm, nranks, id, myrank);
 }
-ncclResult_t ncclCommInitAll(ncclComm_t *comms, int ndev, const int *devlist) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommInitAll,
+    (ncclComm_t *comms, int ndev, const int *devlist), (comms, ndev, devlist)) {
     record_api_call("ncclCommInitAll");
     (void)devlist;
     ncclUniqueId dummy;
@@ -2344,7 +2526,8 @@ ncclResult_t ncclCommInitAll(ncclComm_t *comms, int ndev, const int *devlist) {
     }
     return 0;
 }
-ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t *newcomm, void *cfg) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommSplit,
+    (ncclComm_t comm, int color, int key, ncclComm_t *newcomm, void *cfg), (comm, color, key, newcomm, cfg)) {
     record_api_call("ncclCommSplit");
     (void)key; (void)cfg;
     if (color < 0) {
@@ -2358,10 +2541,14 @@ ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key, ncclComm_t *newc
     }
     return ncclCommInitRank(newcomm, comm ? comm->nranks : 1, child_id, comm ? comm->rank : 0);
 }
-ncclResult_t ncclCommCount(const ncclComm_t comm, int *count) { if (count) *count = comm ? comm->nranks : 1; return 0; }
-ncclResult_t ncclCommUserRank(const ncclComm_t comm, int *rank) { if (rank) *rank = comm ? comm->rank : 0; return 0; }
-ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t *err) { (void)comm; if (err) *err = 0; return 0; }
-ncclResult_t ncclCommDestroy(ncclComm_t comm) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommCount,
+    (const ncclComm_t comm, int *count), (comm, count)) { if (count) *count = comm ? comm->nranks : 1; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommUserRank,
+    (const ncclComm_t comm, int *rank), (comm, rank)) { if (rank) *rank = comm ? comm->rank : 0; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommGetAsyncError,
+    (ncclComm_t comm, ncclResult_t *err), (comm, err)) { (void)comm; if (err) *err = 0; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommDestroy,
+    (ncclComm_t comm), (comm)) {
     record_api_call("ncclCommDestroy");
     if (comm) {
         if (comm->is_tcp) {
@@ -2389,30 +2576,39 @@ ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     }
     return 0;
 }
-ncclResult_t ncclCommFinalize(ncclComm_t comm) { record_api_call("ncclCommFinalize"); (void)comm; return 0; }
-ncclResult_t ncclCommAbort(ncclComm_t comm) { return ncclCommDestroy(comm); }
-ncclResult_t ncclCommRegister(const ncclComm_t comm, void *buff, size_t size, void **handle) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommFinalize,
+    (ncclComm_t comm), (comm)) { record_api_call("ncclCommFinalize"); (void)comm; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommAbort,
+    (ncclComm_t comm), (comm)) { return ncclCommDestroy(comm); }
+METAOPS_LIBRARY(ncclResult_t, ncclCommRegister,
+    (const ncclComm_t comm, void *buff, size_t size, void **handle), (comm, buff, size, handle)) {
     (void)comm; (void)buff; (void)size;
     if (handle) *handle = (void *)(uintptr_t)0x6001;
     return 0;
 }
-ncclResult_t ncclCommDeregister(const ncclComm_t comm, void *handle) { (void)comm; (void)handle; return 0; }
-ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void *buff, size_t size, void **win, int flags) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommDeregister,
+    (const ncclComm_t comm, void *handle), (comm, handle)) { (void)comm; (void)handle; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommWindowRegister,
+    (ncclComm_t comm, void *buff, size_t size, void **win, int flags), (comm, buff, size, win, flags)) {
     (void)comm; (void)buff; (void)size; (void)flags;
     if (win) *win = (void *)(uintptr_t)0x6002;
     return 0;
 }
-ncclResult_t ncclCommWindowDeregister(ncclComm_t comm, void *win) { (void)comm; (void)win; return 0; }
-ncclResult_t ncclCommShrink(ncclComm_t comm, int *excludeRanksList, int excludeRanksCount, ncclComm_t *newcomm, void *cfg, int shrinkFlags) {
+METAOPS_LIBRARY(ncclResult_t, ncclCommWindowDeregister,
+    (ncclComm_t comm, void *win), (comm, win)) { (void)comm; (void)win; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclCommShrink,
+    (ncclComm_t comm, int *excludeRanksList, int excludeRanksCount, ncclComm_t *newcomm, void *cfg, int shrinkFlags), (comm, excludeRanksList, excludeRanksCount, newcomm, cfg, shrinkFlags)) {
     (void)excludeRanksList; (void)excludeRanksCount; (void)cfg; (void)shrinkFlags;
     return ncclCommSplit(comm, 0, 0, newcomm, NULL);
 }
-ncclResult_t ncclRedOpCreatePreMulSum(int *op, void *scalar, int dt, int residence, ncclComm_t comm) {
+METAOPS_LIBRARY(ncclResult_t, ncclRedOpCreatePreMulSum,
+    (int *op, void *scalar, int dt, int residence, ncclComm_t comm), (op, scalar, dt, residence, comm)) {
     (void)scalar; (void)dt; (void)residence; (void)comm;
     if (op) *op = 0; /* fallback to ncclSum */
     return 0;
 }
-ncclResult_t ncclRedOpDestroy(int op, ncclComm_t comm) { (void)op; (void)comm; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclRedOpDestroy,
+    (int op, ncclComm_t comm), (op, comm)) { (void)op; (void)comm; return 0; }
 static int is_small_readable(const void *p) {
     /* Both small posix_memalign buffers and large MAP_NORESERVE mmaps are directly readable/writable
      * in host virtual memory (Linux demand-pages only the touched 4 KiB pages). Callers already
@@ -2479,12 +2675,14 @@ static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, siz
     pthread_mutex_unlock(&s->mu);
 }
 
-ncclResult_t ncclGroupStart(void) {
+METAOPS_LIBRARY(ncclResult_t, ncclGroupStart,
+    (void), ()) {
     record_api_call("ncclGroupStart");
     t_nccl_group_depth++;
     return 0;
 }
-ncclResult_t ncclGroupEnd(void) {
+METAOPS_LIBRARY(ncclResult_t, ncclGroupEnd,
+    (void), ()) {
     record_api_call("ncclGroupEnd");
     if (t_nccl_group_depth > 0) t_nccl_group_depth--;
     if (t_nccl_group_depth == 0 && t_num_pending_recvs > 0) {
@@ -2501,11 +2699,15 @@ ncclResult_t ncclGroupEnd(void) {
     }
     return 0;
 }
-ncclResult_t ncclGroupSimulateEnd(void *simInfo) { (void)simInfo; return 0; }
-ncclResult_t ncclMemAlloc(void **ptr, size_t size) { return cudaMalloc(ptr, size); }
-ncclResult_t ncclMemFree(void *ptr) { return cudaFree(ptr); }
+METAOPS_LIBRARY(ncclResult_t, ncclGroupSimulateEnd,
+    (void *simInfo), (simInfo)) { (void)simInfo; return 0; }
+METAOPS_LIBRARY(ncclResult_t, ncclMemAlloc,
+    (void **ptr, size_t size), (ptr, size)) { return metaops_impl_cudaMalloc(ptr, size); }
+METAOPS_LIBRARY(ncclResult_t, ncclMemFree,
+    (void *ptr), (ptr)) { return metaops_impl_cudaFree(ptr); }
 
-ncclResult_t ncclAllReduce(const void *sendbuff, void *recvbuff, size_t count, int dt, int op, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclAllReduce,
+    (const void *sendbuff, void *recvbuff, size_t count, int dt, int op, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, op, comm, stream)) {
     record_api_call("ncclAllReduce");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
@@ -2549,7 +2751,8 @@ ncclResult_t ncclAllReduce(const void *sendbuff, void *recvbuff, size_t count, i
     record_nccl_op(comm, count, dt, 1);
     return 0;
 }
-ncclResult_t ncclAllGather(const void *sendbuff, void *recvbuff, size_t sendcount, int dt, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclAllGather,
+    (const void *sendbuff, void *recvbuff, size_t sendcount, int dt, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, sendcount, dt, comm, stream)) {
     record_api_call("ncclAllGather");
     (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
@@ -2596,7 +2799,8 @@ ncclResult_t ncclAllGather(const void *sendbuff, void *recvbuff, size_t sendcoun
     record_nccl_op(comm, sendcount * (size_t)nr, dt, 0);
     return 0;
 }
-ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recvcount, int dt, int op, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclReduceScatter,
+    (const void *sendbuff, void *recvbuff, size_t recvcount, int dt, int op, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, recvcount, dt, op, comm, stream)) {
     record_api_call("ncclReduceScatter");
     (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
@@ -2663,7 +2867,8 @@ ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recv
     record_nccl_op(comm, recvcount * (size_t)nr, dt, 0);
     return 0;
 }
-ncclResult_t ncclBroadcast(const void *sendbuff, void *recvbuff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclBroadcast,
+    (const void *sendbuff, void *recvbuff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, root, comm, stream)) {
     record_api_call("ncclBroadcast");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
@@ -2709,10 +2914,12 @@ ncclResult_t ncclBroadcast(const void *sendbuff, void *recvbuff, size_t count, i
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
-ncclResult_t ncclBcast(void *buff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclBcast,
+    (void *buff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream), (buff, count, dt, root, comm, stream)) {
     return ncclBroadcast(buff, buff, count, dt, root, comm, stream);
 }
-ncclResult_t ncclReduce(const void *sendbuff, void *recvbuff, size_t count, int dt, int op, int root, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclReduce,
+    (const void *sendbuff, void *recvbuff, size_t count, int dt, int op, int root, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, op, root, comm, stream)) {
     record_api_call("ncclReduce");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
@@ -2763,7 +2970,8 @@ ncclResult_t ncclReduce(const void *sendbuff, void *recvbuff, size_t count, int 
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
-ncclResult_t ncclAlltoAll(const void *sendbuff, void *recvbuff, size_t count, int dt, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclAlltoAll,
+    (const void *sendbuff, void *recvbuff, size_t count, int dt, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, comm, stream)) {
     record_api_call("ncclAlltoAll");
     (void)sendbuff; (void)recvbuff; (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
@@ -2775,7 +2983,8 @@ ncclResult_t ncclAlltoAll(const void *sendbuff, void *recvbuff, size_t count, in
     record_nccl_op(comm, count * (size_t)nr, dt, 0);
     return 0;
 }
-ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclSend,
+    (const void *sendbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream), (sendbuff, count, dt, peer, comm, stream)) {
     record_api_call("ncclSend");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
@@ -2827,7 +3036,8 @@ ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, nccl
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
-ncclResult_t ncclRecv(void *recvbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream) {
+METAOPS_LIBRARY(ncclResult_t, ncclRecv,
+    (void *recvbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream), (recvbuff, count, dt, peer, comm, stream)) {
     record_api_call("ncclRecv");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
@@ -2857,36 +3067,45 @@ typedef struct MetaCudnnDesc {
     int num_dims;
 } MetaCudnnDesc;
 
-size_t cudnnGetVersion(void) { record_api_call("cudnnGetVersion"); return 91701; }
-size_t cudnnGetCudartVersion(void) { return 12090; }
+METAOPS_LIBRARY(size_t, cudnnGetVersion,
+    (void), ()) { record_api_call("cudnnGetVersion"); return 91701; }
+METAOPS_LIBRARY(size_t, cudnnGetCudartVersion,
+    (void), ()) { return 12090; }
 const char *cudnnGetErrorString(cudnnStatus_t s) { return s == 0 ? "CUDNN_STATUS_SUCCESS" : "CUDNN_STATUS_ERROR"; }
 void cudnnGetLastErrorString(char *message, size_t max_size) {
     if (message && max_size > 0) snprintf(message, max_size, "CUDNN_STATUS_SUCCESS");
 }
-cudnnStatus_t cudnnCreate(void **handle) { record_api_call("cudnnCreate"); if (handle) *handle = calloc(1, 16); return 0; }
-cudnnStatus_t cudnnDestroy(void *handle) { record_api_call("cudnnDestroy"); free(handle); return 0; }
-cudnnStatus_t cudnnSetStream(void *handle, cudaStream_t stream) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnCreate,
+    (void **handle), (handle)) { record_api_call("cudnnCreate"); if (handle) *handle = calloc(1, 16); return 0; }
+METAOPS_LIBRARY(cudnnStatus_t, cudnnDestroy,
+    (void *handle), (handle)) { record_api_call("cudnnDestroy"); free(handle); return 0; }
+METAOPS_LIBRARY(cudnnStatus_t, cudnnSetStream,
+    (void *handle, cudaStream_t stream), (handle, stream)) {
     if (handle) *(cudaStream_t *)handle = stream;
     return 0;
 }
-cudnnStatus_t cudnnGetStream(void *handle, cudaStream_t *stream) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnGetStream,
+    (void *handle, cudaStream_t *stream), (handle, stream)) {
     if (stream) *stream = handle ? *(cudaStream_t *)handle : NULL;
     return 0;
 }
 
-cudnnStatus_t cudnnBackendCreateDescriptor(int descType, void **desc) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendCreateDescriptor,
+    (int descType, void **desc), (descType, desc)) {
     record_api_call("cudnnBackendCreateDescriptor");
     MetaCudnnDesc *d = (MetaCudnnDesc *)calloc(1, sizeof(MetaCudnnDesc));
     if (d) d->desc_type = descType;
     if (desc) *desc = d;
     return 0;
 }
-cudnnStatus_t cudnnBackendDestroyDescriptor(void *desc) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendDestroyDescriptor,
+    (void *desc), (desc)) {
     record_api_call("cudnnBackendDestroyDescriptor");
     free(desc);
     return 0;
 }
-cudnnStatus_t cudnnBackendSetAttribute(void *desc, int attrName, int attrType, int64_t elemCount, const void *arrayOfElements) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendSetAttribute,
+    (void *desc, int attrName, int attrType, int64_t elemCount, const void *arrayOfElements), (desc, attrName, attrType, elemCount, arrayOfElements)) {
     (void)attrType;
     MetaCudnnDesc *d = (MetaCudnnDesc *)desc;
     if (d && attrName == 902 && arrayOfElements && elemCount > 0 && elemCount <= 8) {
@@ -2896,12 +3115,14 @@ cudnnStatus_t cudnnBackendSetAttribute(void *desc, int attrName, int attrType, i
     }
     return 0;
 }
-cudnnStatus_t cudnnBackendFinalize(void *desc) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendFinalize,
+    (void *desc), (desc)) {
     record_api_call("cudnnBackendFinalize");
     (void)desc;
     return 0;
 }
-cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, int64_t requestedElementCount, int64_t *elementCount, void *arrayOfElements) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendGetAttribute,
+    (void *desc, int attrName, int attrType, int64_t requestedElementCount, int64_t *elementCount, void *arrayOfElements), (desc, attrName, attrType, requestedElementCount, elementCount, arrayOfElements)) {
     (void)desc;
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudnnBackendGetAttribute attrName=%d attrType=%d req=%lld array=%p\n",
@@ -2936,7 +3157,8 @@ cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, i
     if (elementCount) *elementCount = 0;
     return 0;
 }
-cudnnStatus_t cudnnBackendExecute(void *handle, void *executionPlan, void *variantPack) {
+METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendExecute,
+    (void *handle, void *executionPlan, void *variantPack), (handle, executionPlan, variantPack)) {
     record_api_call("cudnnBackendExecute");
     (void)handle; (void)executionPlan; (void)variantPack;
     record_kernel_launch(25.0);
@@ -3079,6 +3301,14 @@ int nvmlShutdown(void) { return 0; }
 int nvmlDeviceGetCount_v2(unsigned int *c) { ensure_init(); if (c) *c = (unsigned int)g_num_gpus; return 0; }
 int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) { if (dev) *dev = (void *)(uintptr_t)(0x3000 + idx); return 0; }
 int nvmlDeviceGetName(void *dev, char *name, unsigned int len) { (void)dev; ensure_init(); if (name && len > 0) snprintf(name, len, "%s", g_hw.device_name); return 0; }
+int nvmlDeviceGetCudaComputeCapability(void *dev, int *major, int *minor) {
+    (void)dev;
+    ensure_init();
+    if (!major || !minor) return 2;
+    *major = g_hw.major;
+    *minor = g_hw.minor;
+    return 0;
+}
 int nvmlDeviceGetMemoryInfo(void *dev, void *mem) {
     (void)dev;
     ensure_init();

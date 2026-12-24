@@ -98,6 +98,22 @@ from metaops import get_cuda_interposer_stats
 print(get_cuda_interposer_stats().to_dict())
 ```
 
+Runtime / Driver 的 API 埋点统一放在 metaops 的 C 入口。构建时传入 NVTX3
+头文件目录，再用 NSYS 采集完整入口/出口区间：
+
+```bash
+metaops build-cuda-shim --nvtx-include-dir /path/to/nvtx/include
+# 在被测进程环境中设置 METAOPS_CUDA_NVTX=1，并由 nsys --trace=nvtx 启动。
+```
+
+82 个已实现 Runtime 入口和 50 个 Driver 入口分别位于 `metaops.runtime`、
+`metaops.driver` 域；API range 包含原始名称和线程内序号，出口 marker 保留返回值。
+每个 range 只计一次，出口不另算 API。独立的自动 API JSONL 采集器已移除；
+旧的显式 `METAOPS_CUDA_TRACE_LOG` 仍是模拟时间日志，不作为完整入口采集器使用。
+NVTX 不提供真实 GPU activity、CUPTI correlation ID 或跨线程因果关系。
+详见 [统一 NVTX 采集约定](spec/nvtx-api-trace.md) 和
+[透明 CUDA 兼容模式](spec/transparent-cuda-compat.md)。
+
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
 ```python

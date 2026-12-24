@@ -128,6 +128,8 @@ def build_cuda_interposer(
     force: bool = False,
     cc: str | None = None,
     build_soname_shims: bool = False,
+    cuda_include_dir: str | Path | None = None,
+    nvtx_include_dir: str | Path | None = None,
 ) -> Path:
     """Compile `libmetaops_cuda.so` (and optional SONAME alias symlinks) on Linux.
 
@@ -140,21 +142,45 @@ def build_cuda_interposer(
 
     csrc = find_csrc_dir()
     src_c = csrc / "metaops_cuda.c"
-    src_h = csrc / "metaops_cuda.h"
     src_map = csrc / "metaops_cuda.map"
 
     target_dir = Path(out_dir) if out_dir is not None else default_shim_build_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     so_path = target_dir / "libmetaops_cuda.so"
 
-    latest_src_mtime = max(src_c.stat().st_mtime, src_h.stat().st_mtime, src_map.stat().st_mtime)
-    needs_build = force or (not so_path.is_file()) or (so_path.stat().st_mtime < latest_src_mtime)
+    compiler = cc or os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    if not compiler:
+        raise RuntimeError("No C compiler found to build libmetaops_cuda.so")
+    cuda_major = 12
+    extra_flags: list[str] = []
+    extra_sources: list[str] = []
+    if cuda_include_dir is not None:
+        include = Path(cuda_include_dir).resolve()
+        probe = target_dir / "device_abi.c"
+        probe.write_text('#include <stdio.h>\n#include <cuda_runtime_api.h>\n'
+                         'int main(void) { printf("%d %zu\\n", CUDART_VERSION, sizeof(struct cudaDeviceProp)); }\n')
+        probe_bin = target_dir / "device_abi"
+        subprocess.run([compiler, f"-I{include}", str(probe), "-o", str(probe_bin)], check=True)
+        version, prop_size = map(int, subprocess.check_output([str(probe_bin)], text=True).split())
+        cuda_major = version // 1000
+        if cuda_major not in (12, 13):
+            raise ValueError(f"Unsupported CUDA Runtime ABI: {version}")
+        extra_flags += [f"-I{include}", f"-DMETAOPS_CUDA_VERSION={version}",
+                        f"-DMETAOPS_CUDA_DEVICE_PROP_SIZE={prop_size}"]
+        extra_sources.append(str(csrc / "metaops_cuda_properties.c"))
+        generated_map = target_dir / "metaops_cuda.map"
+        generated_map.write_text(src_map.read_text().replace(".so.12", f".so.{cuda_major}"))
+        src_map = generated_map
+    if nvtx_include_dir is not None:
+        nvtx_include = Path(nvtx_include_dir).resolve()
+        if not (nvtx_include / "nvtx3/nvToolsExt.h").is_file():
+            raise ValueError(f"NVTX3 headers not found in {nvtx_include}")
+        extra_flags.append(f"-I{nvtx_include}")
+
+    latest_src_mtime = max(p.stat().st_mtime for p in csrc.iterdir() if p.suffix in {".c", ".h", ".map"})
+    needs_build = force or bool(extra_flags) or (not so_path.is_file()) or (so_path.stat().st_mtime < latest_src_mtime)
 
     if needs_build:
-        compiler = cc or os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
-        if not compiler:
-            raise RuntimeError("No C compiler (gcc/cc/clang) found in PATH to build libmetaops_cuda.so")
-
         tmp_so = target_dir / f".libmetaops_cuda.{os.getpid()}.so"
         cmd = [
             compiler,
@@ -164,9 +190,12 @@ def build_cuda_interposer(
             "-Wall",
             "-Wextra",
             f"-I{csrc}",
+            *extra_flags,
             f"-Wl,--version-script={src_map}",
             "-Wl,-soname,libmetaops_cuda.so",
             str(src_c),
+            str(csrc / "metaops_nvtx.c"),
+            *extra_sources,
             "-o",
             str(tmp_so),
             "-ldl",
@@ -174,7 +203,7 @@ def build_cuda_interposer(
             "-lpthread",
             "-lm",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if res.returncode != 0:
             tmp_so.unlink(missing_ok=True)
             raise RuntimeError(
@@ -187,6 +216,7 @@ def build_cuda_interposer(
         shims_dir = target_dir / "shims"
         shims_dir.mkdir(parents=True, exist_ok=True)
         for soname in SONAME_SHIM_TARGETS:
+            soname = soname.replace(".so.12", f".so.{cuda_major}")
             link_path = shims_dir / soname
             if link_path.is_symlink() or link_path.exists():
                 link_path.unlink()
@@ -213,7 +243,7 @@ def is_cuda_interposer_active() -> bool:
     try:
         proc = ctypes.CDLL(None)
         return hasattr(proc, "metaops_cuda_get_stats")
-    except Exception:
+    except OSError:
         return False
 
 
@@ -274,7 +304,7 @@ def cuda_interposer_env(
     base_env: Mapping[str, str] | None = None,
     prepend_soname_shims: bool = False,
 ) -> dict[str, str]:
-    """Build environment variables that inject `libmetaops_cuda.so` via `LD_PRELOAD`."""
+    """Inject the Mock library; nsys captures its optional NVTX API ranges."""
     so_path = (
         Path(lib_path).resolve()
         if lib_path is not None

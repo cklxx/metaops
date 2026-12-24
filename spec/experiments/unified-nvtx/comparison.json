@@ -1,0 +1,801 @@
+{
+  "requests": [
+    {
+      "index": 0,
+      "duration_ms": {
+        "native": 7043.193803,
+        "mock": 2024.295994
+      },
+      "threads": {
+        "main": {
+          "driver": {
+            "native_count": 7,
+            "mock_count": 7,
+            "exact_order": true,
+            "native_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "mock_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "delta": {},
+            "first_difference": null
+          },
+          "all_runtime": {
+            "native_count": 33,
+            "mock_count": 33,
+            "exact_order": true,
+            "native_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "mock_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "delta": {},
+            "first_difference": null
+          },
+          "core": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "library_core_counts": {
+            "cublas": {},
+            "cudnn_kernel": {},
+            "remaining": {
+              "cudaStreamWaitEvent": 1,
+              "cudaMemcpyAsync": 2,
+              "cudaStreamSynchronize": 2,
+              "cudaDeviceSynchronize": 1
+            }
+          },
+          "remaining": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "control": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          }
+        },
+        "execute": {
+          "driver": {
+            "native_count": 251660,
+            "mock_count": 195281,
+            "exact_order": false,
+            "native_sha256": "26639da42e877b72115dec46c62f912791230d04686c454f42dd72da1f0f5ffe",
+            "mock_sha256": "008f4ea517e080d4a7c1bda5f4096989152f3364ea400478526d2103696fb311",
+            "delta": {
+              "cuCtxGetCurrent": -2930,
+              "cuFuncGetAttribute": -1706,
+              "cuKernelGetFunction": -2930,
+              "cuKernelGetName": -42953,
+              "cuLaunchKernel": -2930,
+              "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": -2930
+            },
+            "first_difference": 13
+          },
+          "all_runtime": {
+            "native_count": 636948,
+            "mock_count": 603354,
+            "exact_order": false,
+            "native_sha256": "91c138f35aa862a1057b351ad43f62a5ee3a20a5bab1ae3998281803d5b61da9",
+            "mock_sha256": "a1a07e9f047327df1d085a0fbc5c41464cc3cc0ea4477826f2c62f78df3d81d2",
+            "delta": {
+              "cudaDeviceGetAttribute": -2934,
+              "cudaFuncGetAttributes": -206,
+              "cudaFuncSetAttribute": -6,
+              "cudaGetDevice": -2931,
+              "cudaGetErrorString": -821,
+              "cudaGetLastError": -11915,
+              "cudaLaunchKernel": -5004,
+              "cudaLaunchKernelExC": -1487,
+              "cudaMemsetAsync": -3704,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessor": -4143,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 21,
+              "cudaPeekAtLastError": -464
+            },
+            "first_difference": 240
+          },
+          "core": {
+            "native_count": 49503,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "5a7ee6e19315a99e8c744e4a9f5e0fc4758afb62f0d51f6ab669f904c049469c",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaLaunchKernel": -6491,
+              "cudaMemsetAsync": -3704
+            },
+            "first_difference": 33
+          },
+          "library_core_counts": {
+            "cublas": {
+              "cudaMemsetAsync": 3645,
+              "cudaLaunchKernel": 5432
+            },
+            "cudnn_kernel": {
+              "cudaLaunchKernel": 1059
+            },
+            "remaining": {
+              "cudaMemcpyAsync": 323,
+              "cudaStreamSynchronize": 57,
+              "cudaLaunchKernel": 37963,
+              "cudaEventRecord": 481,
+              "cudaStreamWaitEvent": 480,
+              "cudaMemsetAsync": 63
+            }
+          },
+          "remaining": {
+            "native_count": 39367,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "91c3867aa331fcf1d3d4c5c8b6f24d50895642cf27794136ef19d05cc070cff3",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaMemsetAsync": -59
+            },
+            "first_difference": 33
+          },
+          "control": {
+            "native_count": 1341,
+            "mock_count": 1341,
+            "exact_order": true,
+            "native_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "mock_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "delta": {},
+            "first_difference": null
+          }
+        }
+      },
+      "phases": {
+        "transformer": {
+          "native_spans": 4,
+          "mock_spans": 4,
+          "exact": 4
+        },
+        "block": {
+          "native_spans": 192,
+          "mock_spans": 192,
+          "exact": 192
+        },
+        "attention": {
+          "native_spans": 1152,
+          "mock_spans": 1152,
+          "exact": 1152
+        },
+        "decode": {
+          "native_spans": 1,
+          "mock_spans": 1,
+          "exact": 0
+        }
+      }
+    },
+    {
+      "index": 1,
+      "duration_ms": {
+        "native": 7040.608901,
+        "mock": 2037.230802
+      },
+      "threads": {
+        "main": {
+          "driver": {
+            "native_count": 7,
+            "mock_count": 7,
+            "exact_order": true,
+            "native_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "mock_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "delta": {},
+            "first_difference": null
+          },
+          "all_runtime": {
+            "native_count": 33,
+            "mock_count": 33,
+            "exact_order": true,
+            "native_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "mock_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "delta": {},
+            "first_difference": null
+          },
+          "core": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "library_core_counts": {
+            "cublas": {},
+            "cudnn_kernel": {},
+            "remaining": {
+              "cudaStreamWaitEvent": 1,
+              "cudaMemcpyAsync": 2,
+              "cudaStreamSynchronize": 2,
+              "cudaDeviceSynchronize": 1
+            }
+          },
+          "remaining": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "control": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          }
+        },
+        "execute": {
+          "driver": {
+            "native_count": 251660,
+            "mock_count": 195281,
+            "exact_order": false,
+            "native_sha256": "26639da42e877b72115dec46c62f912791230d04686c454f42dd72da1f0f5ffe",
+            "mock_sha256": "008f4ea517e080d4a7c1bda5f4096989152f3364ea400478526d2103696fb311",
+            "delta": {
+              "cuCtxGetCurrent": -2930,
+              "cuFuncGetAttribute": -1706,
+              "cuKernelGetFunction": -2930,
+              "cuKernelGetName": -42953,
+              "cuLaunchKernel": -2930,
+              "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": -2930
+            },
+            "first_difference": 13
+          },
+          "all_runtime": {
+            "native_count": 636948,
+            "mock_count": 603354,
+            "exact_order": false,
+            "native_sha256": "91c138f35aa862a1057b351ad43f62a5ee3a20a5bab1ae3998281803d5b61da9",
+            "mock_sha256": "a1a07e9f047327df1d085a0fbc5c41464cc3cc0ea4477826f2c62f78df3d81d2",
+            "delta": {
+              "cudaDeviceGetAttribute": -2934,
+              "cudaFuncGetAttributes": -206,
+              "cudaFuncSetAttribute": -6,
+              "cudaGetDevice": -2931,
+              "cudaGetErrorString": -821,
+              "cudaGetLastError": -11915,
+              "cudaLaunchKernel": -5004,
+              "cudaLaunchKernelExC": -1487,
+              "cudaMemsetAsync": -3704,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessor": -4143,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 21,
+              "cudaPeekAtLastError": -464
+            },
+            "first_difference": 240
+          },
+          "core": {
+            "native_count": 49503,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "5a7ee6e19315a99e8c744e4a9f5e0fc4758afb62f0d51f6ab669f904c049469c",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaLaunchKernel": -6491,
+              "cudaMemsetAsync": -3704
+            },
+            "first_difference": 33
+          },
+          "library_core_counts": {
+            "cublas": {
+              "cudaMemsetAsync": 3645,
+              "cudaLaunchKernel": 5432
+            },
+            "cudnn_kernel": {
+              "cudaLaunchKernel": 1059
+            },
+            "remaining": {
+              "cudaMemcpyAsync": 323,
+              "cudaStreamSynchronize": 57,
+              "cudaLaunchKernel": 37963,
+              "cudaEventRecord": 481,
+              "cudaStreamWaitEvent": 480,
+              "cudaMemsetAsync": 63
+            }
+          },
+          "remaining": {
+            "native_count": 39367,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "91c3867aa331fcf1d3d4c5c8b6f24d50895642cf27794136ef19d05cc070cff3",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaMemsetAsync": -59
+            },
+            "first_difference": 33
+          },
+          "control": {
+            "native_count": 1341,
+            "mock_count": 1341,
+            "exact_order": true,
+            "native_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "mock_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "delta": {},
+            "first_difference": null
+          }
+        }
+      },
+      "phases": {
+        "transformer": {
+          "native_spans": 4,
+          "mock_spans": 4,
+          "exact": 4
+        },
+        "block": {
+          "native_spans": 192,
+          "mock_spans": 192,
+          "exact": 192
+        },
+        "attention": {
+          "native_spans": 1152,
+          "mock_spans": 1152,
+          "exact": 1152
+        },
+        "decode": {
+          "native_spans": 1,
+          "mock_spans": 1,
+          "exact": 0
+        }
+      }
+    },
+    {
+      "index": 2,
+      "duration_ms": {
+        "native": 7043.140833,
+        "mock": 2069.74559
+      },
+      "threads": {
+        "main": {
+          "driver": {
+            "native_count": 7,
+            "mock_count": 7,
+            "exact_order": true,
+            "native_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "mock_sha256": "a96dd0db58a5458e799ac6f00f3a77d2ff7d89890f5f16689507202db6416ef6",
+            "delta": {},
+            "first_difference": null
+          },
+          "all_runtime": {
+            "native_count": 33,
+            "mock_count": 33,
+            "exact_order": true,
+            "native_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "mock_sha256": "a9bf117a9ecdf4d47161651617acdc099dab5864a7c01f3b05b65780db60abad",
+            "delta": {},
+            "first_difference": null
+          },
+          "core": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "library_core_counts": {
+            "cublas": {},
+            "cudnn_kernel": {},
+            "remaining": {
+              "cudaStreamWaitEvent": 1,
+              "cudaMemcpyAsync": 2,
+              "cudaStreamSynchronize": 2,
+              "cudaDeviceSynchronize": 1
+            }
+          },
+          "remaining": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          },
+          "control": {
+            "native_count": 6,
+            "mock_count": 6,
+            "exact_order": true,
+            "native_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "mock_sha256": "9f8e5aa59ce3c595e84f73c9c3d7269d2fa27e2907b7657e910deaa971d80192",
+            "delta": {},
+            "first_difference": null
+          }
+        },
+        "execute": {
+          "driver": {
+            "native_count": 251660,
+            "mock_count": 195281,
+            "exact_order": false,
+            "native_sha256": "26639da42e877b72115dec46c62f912791230d04686c454f42dd72da1f0f5ffe",
+            "mock_sha256": "008f4ea517e080d4a7c1bda5f4096989152f3364ea400478526d2103696fb311",
+            "delta": {
+              "cuCtxGetCurrent": -2930,
+              "cuFuncGetAttribute": -1706,
+              "cuKernelGetFunction": -2930,
+              "cuKernelGetName": -42953,
+              "cuLaunchKernel": -2930,
+              "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": -2930
+            },
+            "first_difference": 13
+          },
+          "all_runtime": {
+            "native_count": 636948,
+            "mock_count": 603354,
+            "exact_order": false,
+            "native_sha256": "91c138f35aa862a1057b351ad43f62a5ee3a20a5bab1ae3998281803d5b61da9",
+            "mock_sha256": "a1a07e9f047327df1d085a0fbc5c41464cc3cc0ea4477826f2c62f78df3d81d2",
+            "delta": {
+              "cudaDeviceGetAttribute": -2934,
+              "cudaFuncGetAttributes": -206,
+              "cudaFuncSetAttribute": -6,
+              "cudaGetDevice": -2931,
+              "cudaGetErrorString": -821,
+              "cudaGetLastError": -11915,
+              "cudaLaunchKernel": -5004,
+              "cudaLaunchKernelExC": -1487,
+              "cudaMemsetAsync": -3704,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessor": -4143,
+              "cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 21,
+              "cudaPeekAtLastError": -464
+            },
+            "first_difference": 240
+          },
+          "core": {
+            "native_count": 49503,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "5a7ee6e19315a99e8c744e4a9f5e0fc4758afb62f0d51f6ab669f904c049469c",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaLaunchKernel": -6491,
+              "cudaMemsetAsync": -3704
+            },
+            "first_difference": 33
+          },
+          "library_core_counts": {
+            "cublas": {
+              "cudaMemsetAsync": 3645,
+              "cudaLaunchKernel": 5432
+            },
+            "cudnn_kernel": {
+              "cudaLaunchKernel": 1059
+            },
+            "remaining": {
+              "cudaMemcpyAsync": 323,
+              "cudaStreamSynchronize": 57,
+              "cudaLaunchKernel": 37963,
+              "cudaEventRecord": 481,
+              "cudaStreamWaitEvent": 480,
+              "cudaMemsetAsync": 63
+            }
+          },
+          "remaining": {
+            "native_count": 39367,
+            "mock_count": 39308,
+            "exact_order": false,
+            "native_sha256": "91c3867aa331fcf1d3d4c5c8b6f24d50895642cf27794136ef19d05cc070cff3",
+            "mock_sha256": "beda1cf8f687a200f1fcf8a29be0137ab27412863ecb3ec2e7c6dc066750553b",
+            "delta": {
+              "cudaMemsetAsync": -59
+            },
+            "first_difference": 33
+          },
+          "control": {
+            "native_count": 1341,
+            "mock_count": 1341,
+            "exact_order": true,
+            "native_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "mock_sha256": "932acd77f856e46beabe021d717f4949a2f8da589778312d4035da57f66c133e",
+            "delta": {},
+            "first_difference": null
+          }
+        }
+      },
+      "phases": {
+        "transformer": {
+          "native_spans": 4,
+          "mock_spans": 4,
+          "exact": 4
+        },
+        "block": {
+          "native_spans": 192,
+          "mock_spans": 192,
+          "exact": 192
+        },
+        "attention": {
+          "native_spans": 1152,
+          "mock_spans": 1152,
+          "exact": 1152
+        },
+        "decode": {
+          "native_spans": 1,
+          "mock_spans": 1,
+          "exact": 0
+        }
+      }
+    }
+  ],
+  "mock_tag": "mock-final",
+  "cudnn_binary_sha256": "0723ff6f2e611c73b62035b0f9e798f42c91bd3a671bc494139344b605097cf1",
+  "native_result": {
+    "workload_sha256": "fb6c5f1fcf06368a0466f64baf32b8ef622f98d636ef86a9dbc753989eb2afff",
+    "config": {
+      "stage_id": 0,
+      "num_gpus": 1,
+      "max_num_seqs": 1,
+      "step_execution": false,
+      "request_batch_max_wait_ms": 0,
+      "model_class_name": "LTX2Pipeline",
+      "distributed_executor_backend": "uni",
+      "enable_layerwise_offload": true,
+      "enforce_eager": true,
+      "diffusion_attention_config": {
+        "default": {
+          "backend": "TORCH_SDPA"
+        }
+      }
+    },
+    "params": {
+      "width": 384,
+      "height": 256,
+      "num_frames": 25,
+      "fps": 24,
+      "num_inference_steps": 4,
+      "seed": 42,
+      "max_sequence_length": 128,
+      "guidance_scale": 1.0,
+      "guidance_scale_provided": true
+    },
+    "backends": {
+      "cudnn": true,
+      "cudnn_sdp": false,
+      "flash_sdp": true,
+      "mem_efficient_sdp": true,
+      "math_sdp": true
+    },
+    "nvidia_fds": [
+      "/dev/nvidiactl",
+      "/dev/nvidia2",
+      "/dev/nvidia-uvm",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidiactl",
+      "/dev/nvidia-uvm",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2",
+      "/dev/nvidia2"
+    ],
+    "outputs": [
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      },
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      },
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      }
+    ]
+  },
+  "native_source_check": {
+    "commit": "119044e4754673a77f6ea440a6a66027e27298f3",
+    "checked": 2717,
+    "mismatch": []
+  },
+  "mock-final_result": {
+    "workload_sha256": "fb6c5f1fcf06368a0466f64baf32b8ef622f98d636ef86a9dbc753989eb2afff",
+    "config": {
+      "stage_id": 0,
+      "num_gpus": 1,
+      "max_num_seqs": 1,
+      "step_execution": false,
+      "request_batch_max_wait_ms": 0,
+      "model_class_name": "LTX2Pipeline",
+      "distributed_executor_backend": "uni",
+      "enable_layerwise_offload": true,
+      "enforce_eager": true,
+      "diffusion_attention_config": {
+        "default": {
+          "backend": "TORCH_SDPA"
+        }
+      }
+    },
+    "params": {
+      "width": 384,
+      "height": 256,
+      "num_frames": 25,
+      "fps": 24,
+      "num_inference_steps": 4,
+      "seed": 42,
+      "max_sequence_length": 128,
+      "guidance_scale": 1.0,
+      "guidance_scale_provided": true
+    },
+    "backends": {
+      "cudnn": true,
+      "cudnn_sdp": false,
+      "flash_sdp": true,
+      "mem_efficient_sdp": true,
+      "math_sdp": true
+    },
+    "nvidia_fds": [],
+    "outputs": [
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      },
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      },
+      {
+        "finished": true,
+        "video_shape": [
+          1,
+          1,
+          25,
+          256,
+          384,
+          3
+        ],
+        "audio_shape": [
+          1,
+          2,
+          48480
+        ]
+      }
+    ]
+  },
+  "mock-final_source_check": {
+    "commit": "119044e4754673a77f6ea440a6a66027e27298f3",
+    "checked": 2717,
+    "mismatch": []
+  },
+  "input_equality": {
+    "params": true,
+    "config": true,
+    "packages": true,
+    "backends": true,
+    "workload_sha256": true,
+    "framework_functions": true,
+    "executor": true,
+    "scheduler": true,
+    "outputs": true,
+    "marker_label_order": true
+  },
+  "nvtx_sequence_stability": {
+    "main": true,
+    "execute": true
+  },
+  "phase_marker_validation": {
+    "native": [
+      {
+        "request": "request 0 steps=4",
+        "equal": true
+      },
+      {
+        "request": "request 1 steps=4",
+        "equal": true
+      },
+      {
+        "request": "request 2 steps=4",
+        "equal": true
+      }
+    ],
+    "mock-final": [
+      {
+        "request": "request 0 steps=4",
+        "equal": true
+      },
+      {
+        "request": "request 1 steps=4",
+        "equal": true
+      },
+      {
+        "request": "request 2 steps=4",
+        "equal": true
+      }
+    ]
+  },
+  "native_sequence_stability": {
+    "main": true,
+    "execute": true
+  }
+}
