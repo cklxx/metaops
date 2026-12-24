@@ -782,11 +782,18 @@ static void mark_alloc_has_real_data(const void *ptr) {
     pthread_mutex_unlock(&g_state_mu);
 }
 
+static inline int looks_like_pickle_blob(const void *src, size_t count) {
+    if (!src || count < 2) return 0;
+    const unsigned char *b = (const unsigned char *)src;
+    return (b[0] == 0x80 && b[1] >= 2 && b[1] <= 5);
+}
+
 static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
     if (!dst || !src || count == 0) return;
     ensure_init();
     int src_large = 0, dst_large = 0;
     int src_has_real = 1;
+    int h2d_needs_copy = 1;
     pthread_mutex_lock(&g_state_mu);
     VAlloc *sa = find_alloc_containing_locked(src);
     VAlloc *da = find_alloc_containing_locked(dst);
@@ -803,22 +810,28 @@ static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
     }
     if (kind == 1) {
         g_stats.h2d_bytes += count;
-        if (da && count <= g_ctrl_copy_limit) da->has_real_data = 1;
+        if (count >= 4096) g_stats.sim_total_us += estimate_pcie_us(count);
+        if (dst_large && count > g_small_limit) {
+            h2d_needs_copy = (count <= g_ctrl_copy_limit) && looks_like_pickle_blob(src, count);
+        }
+        if (da && h2d_needs_copy) da->has_real_data = 1;
     } else if (kind == 2) {
         g_stats.d2h_bytes += count;
+        if (count >= 4096) g_stats.sim_total_us += estimate_pcie_us(count);
     } else if (kind == 3) {
         g_stats.d2d_bytes += count;
         if (da && src_has_real && count <= g_ctrl_copy_limit) da->has_real_data = 1;
     }
     pthread_mutex_unlock(&g_state_mu);
 
-    /* Decoupled zero-RSS policy:
+    /* Decoupled zero-RSS + zero-page-fault policy:
      *   - Keep 4 MiB vmem_alloc threshold so all 20 MiB+ CUDACachingAllocator segments stay zero-RSS mmap.
-     *   - Allow H2D (kind==1) up to g_ctrl_copy_limit (64 MiB) so large pickled DCP Metadata round-trips
-     *     losslessly (Linux MAP_NORESERVE faults only the exact touched 4 KiB pages).
+     *   - On H2D (kind==1): always copy <= 4 MiB; for 4..64 MiB copy ONLY Python pickle control-plane blobs
+     *     (header 0x80 0x02..0x05) so 80B DCP metadata round-trips losslessly while dcp.load() weight shards
+     *     never fault millions of anonymous 4 KiB pages into host RAM!
      *   - Drop huge H2D (> 64 MiB) and untouched large D2D/D2H (> 4 MiB with has_real_data==0) zero-RSS. */
     if (kind == 1) {
-        if (dst_large && count > g_ctrl_copy_limit) return;
+        if (!h2d_needs_copy) return;
         memcpy(dst, src, count);
         return;
     }
