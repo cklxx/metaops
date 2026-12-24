@@ -98,6 +98,23 @@ from metaops import get_cuda_interposer_stats
 print(get_cuda_interposer_stats().to_dict())
 ```
 
+运行时默认采集被劫持的 Runtime / Driver API（不依赖 GPU 或 NSYS）：
+
+```bash
+metaops cuda-run -- python your_cuda_workload.py
+```
+
+轻量日志记录每个公共 API 入口的原始名称、Runtime/Driver 类型、PID、TID、线程内序号。
+`nsys-timeline` 可直接读取，默认按指定 NSYS 基线的 API 集合统计和比较；
+`--cuda-scope all` 可展开全部已采集入口。原始日志保留，范围外调用单独列出。
+不再提供 CUPTI 兼容接口或 NSYS 离线合并。详见 [CUDA 调用日志](spec/cuda-call-log.md)。
+
+默认在工作进程当前目录生成 `metaops-cuda-calls-<rank>-<pid>-<随机串>.jsonl`，
+并在 stderr 输出路径。`--call-log` / `METAOPS_CUDA_CALL_LOG` 仅用于指定输出位置，
+无需设置即可采集；原来的 `LD_PRELOAD` 或启动脚本同样生效。
+需要更新所加载的 Mock 库；若用 `--lib-path` 固定旧库，
+先重建该库。采集范围是实际进入 Mock 的已支持入口，真实 CUDA 基线仍由 NSYS 提供。
+
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
 ```python
