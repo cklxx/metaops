@@ -1746,9 +1746,18 @@ typedef struct ncclUniqueId {
     char internal[128];
 } ncclUniqueId;
 
-#define META_NCCL_SHM_DATA_BYTES (4ULL * 1024ULL * 1024ULL)
-#define META_NCCL_MAX_RANKS 16
+#define META_NCCL_SHM_DATA_BYTES (64ULL * 1024ULL * 1024ULL)
+#define META_NCCL_MAX_RANKS 256
+#define META_NCCL_P2P_SLOTS 64
 #define META_NCCL_P2P_SLOT_BYTES (4ULL * 1024ULL * 1024ULL)
+
+typedef struct MetaP2PSlot {
+    int used;
+    int src;
+    int dst;
+    size_t bytes;
+    unsigned char buf[META_NCCL_P2P_SLOT_BYTES];
+} MetaP2PSlot;
 
 typedef struct MetaShmComm {
     volatile int ready;
@@ -1758,11 +1767,8 @@ typedef struct MetaShmComm {
     pthread_cond_t cv;
     uint64_t barrier_gen;
     int barrier_arrived;
-    /* P2P mailbox for ncclSend/ncclRecv (used by dist.gather_object / dist.scatter_object_list) */
-    uint64_t p2p_seq[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
-    uint64_t p2p_consumed[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
-    size_t p2p_bytes[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS];
-    unsigned char p2p_buf[META_NCCL_MAX_RANKS][META_NCCL_MAX_RANKS][META_NCCL_P2P_SLOT_BYTES];
+    /* Scalable P2P mailbox queue for up to 256 ranks (O(slots) instead of O(N^2)) */
+    MetaP2PSlot p2p_slots[META_NCCL_P2P_SLOTS];
     unsigned char data[META_NCCL_SHM_DATA_BYTES];
 } MetaShmComm;
 
@@ -1773,7 +1779,7 @@ typedef struct PendingRecv {
     size_t bytes;
 } PendingRecv;
 
-#define MAX_PENDING_RECVS 64
+#define MAX_PENDING_RECVS 512
 static __thread int t_nccl_group_depth = 0;
 static __thread PendingRecv t_pending_recvs[MAX_PENDING_RECVS];
 static __thread int t_num_pending_recvs = 0;
@@ -1808,8 +1814,11 @@ static MetaShmComm *attach_shm_comm(const char *shm_name, int nranks) {
         MetaShmComm *s = (MetaShmComm *)mmap(NULL, sizeof(MetaShmComm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);
         if (s == MAP_FAILED) return NULL;
-        /* Only zero control header; fresh shm_open+ftruncate is lazily zero-filled by OS */
-        memset(s, 0, offsetof(MetaShmComm, p2p_buf));
+        /* Zero control header + slot metadata flags; payload buffers are lazily zero-filled by OS */
+        memset(s, 0, offsetof(MetaShmComm, p2p_slots));
+        for (int i = 0; i < META_NCCL_P2P_SLOTS; ++i) {
+            s->p2p_slots[i].used = 0;
+        }
         pthread_mutexattr_t ma;
         pthread_condattr_t ca;
         pthread_mutexattr_init(&ma);
@@ -1825,8 +1834,8 @@ static MetaShmComm *attach_shm_comm(const char *shm_name, int nranks) {
         __atomic_store_n(&s->ready, 1, __ATOMIC_RELEASE);
         return s;
     }
-    /* Another rank created it first; wait until initialized */
-    for (int retry = 0; retry < 5000; ++retry) {
+    /* Another rank created it first; wait up to 30s for large-scale (64-256 rank) startup */
+    for (int retry = 0; retry < 30000; ++retry) {
         fd = shm_open(shm_name, O_RDWR, 0600);
         if (fd >= 0) {
             struct stat st;
@@ -1834,21 +1843,21 @@ static MetaShmComm *attach_shm_comm(const char *shm_name, int nranks) {
                 MetaShmComm *s = (MetaShmComm *)mmap(NULL, sizeof(MetaShmComm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 close(fd);
                 if (s == MAP_FAILED) return NULL;
-                for (int w = 0; w < 5000; ++w) {
+                for (int w = 0; w < 30000; ++w) {
                     if (__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) == 1) {
                         pthread_mutex_lock(&s->mu);
                         s->active_refs++;
                         pthread_mutex_unlock(&s->mu);
                         return s;
                     }
-                    usleep(100);
+                    usleep(1000);
                 }
                 munmap(s, sizeof(MetaShmComm));
                 return NULL;
             }
             close(fd);
         }
-        usleep(100);
+        usleep(1000);
     }
     return NULL;
 }
@@ -2102,12 +2111,11 @@ ncclResult_t ncclRedOpCreatePreMulSum(int *op, void *scalar, int dt, int residen
 }
 ncclResult_t ncclRedOpDestroy(int op, ncclComm_t comm) { (void)op; (void)comm; return 0; }
 static int is_small_readable(const void *p) {
-    if (!p) return 0;
-    pthread_mutex_lock(&g_state_mu);
-    VAlloc *a = find_alloc_containing_locked(p);
-    int ok = (!a || !a->is_large);
-    pthread_mutex_unlock(&g_state_mu);
-    return ok;
+    /* Both small posix_memalign buffers and large MAP_NORESERVE mmaps are directly readable/writable
+     * in host virtual memory (Linux demand-pages only the touched 4 KiB pages). Callers already
+     * bound transfer size via META_NCCL_SHM_DATA_BYTES / META_NCCL_P2P_SLOT_BYTES, so tensors carved
+     * out of PyTorch CUDACachingAllocator 20 MiB segments work seamlessly at any model scale! */
+    return p != NULL;
 }
 
 static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, size_t bytes) {
@@ -2116,15 +2124,24 @@ static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, siz
     if (me < 0 || me >= META_NCCL_MAX_RANKS || peer < 0 || peer >= META_NCCL_MAX_RANKS) return;
     MetaShmComm *s = comm->shm;
     pthread_mutex_lock(&s->mu);
-    while (s->p2p_seq[peer][me] <= s->p2p_consumed[peer][me]) {
-        pthread_cond_wait(&s->cv, &s->mu);
+    int found = -1;
+    while (found < 0) {
+        for (int i = 0; i < META_NCCL_P2P_SLOTS; ++i) {
+            if (s->p2p_slots[i].used && s->p2p_slots[i].src == peer && s->p2p_slots[i].dst == me) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            pthread_cond_wait(&s->cv, &s->mu);
+        }
     }
-    size_t avail = s->p2p_bytes[peer][me];
+    size_t avail = s->p2p_slots[found].bytes;
     size_t copy_n = bytes < avail ? bytes : avail;
     if (copy_n > 0 && copy_n <= META_NCCL_P2P_SLOT_BYTES && recvbuff && is_small_readable(recvbuff)) {
-        memcpy(recvbuff, s->p2p_buf[peer][me], copy_n);
+        memcpy(recvbuff, s->p2p_slots[found].buf, copy_n);
     }
-    s->p2p_consumed[peer][me]++;
+    s->p2p_slots[found].used = 0;
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
 }
@@ -2290,17 +2307,27 @@ ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, nccl
         if (me >= 0 && me < META_NCCL_MAX_RANKS && peer >= 0 && peer < META_NCCL_MAX_RANKS) {
             MetaShmComm *s = comm->shm;
             pthread_mutex_lock(&s->mu);
-            /* Wait if previous message in this directed channel hasn't been consumed yet */
-            while (s->p2p_seq[me][peer] > s->p2p_consumed[me][peer]) {
-                pthread_cond_wait(&s->cv, &s->mu);
+            int slot = -1;
+            while (slot < 0) {
+                for (int i = 0; i < META_NCCL_P2P_SLOTS; ++i) {
+                    if (!s->p2p_slots[i].used) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    pthread_cond_wait(&s->cv, &s->mu);
+                }
             }
+            s->p2p_slots[slot].used = 1;
+            s->p2p_slots[slot].src = me;
+            s->p2p_slots[slot].dst = peer;
             if (bytes > 0 && bytes <= META_NCCL_P2P_SLOT_BYTES && sendbuff && is_small_readable(sendbuff)) {
-                memcpy(s->p2p_buf[me][peer], sendbuff, bytes);
-                s->p2p_bytes[me][peer] = bytes;
+                memcpy(s->p2p_slots[slot].buf, sendbuff, bytes);
+                s->p2p_slots[slot].bytes = bytes;
             } else {
-                s->p2p_bytes[me][peer] = 0;
+                s->p2p_slots[slot].bytes = 0;
             }
-            s->p2p_seq[me][peer]++;
             pthread_cond_broadcast(&s->cv);
             pthread_mutex_unlock(&s->mu);
         }
