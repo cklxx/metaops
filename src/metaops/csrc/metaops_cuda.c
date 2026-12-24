@@ -20,16 +20,21 @@
 #define _GNU_SOURCE
 #include "metaops_cuda.h"
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <stddef.h>
@@ -95,6 +100,7 @@ static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static HwSpec g_hw;
 static int g_num_gpus = 8;
 static size_t g_small_limit = 4ULL * 1024ULL * 1024ULL;
+static size_t g_ctrl_copy_limit = 64ULL * 1024ULL * 1024ULL;
 static size_t g_ring_bytes = 16ULL * 1024ULL * 1024ULL;
 static unsigned char *g_ring_buf = NULL;
 static int g_trace = 0;
@@ -341,6 +347,8 @@ static void init_interposer(void) {
     if (ngpu && atoi(ngpu) > 0) g_num_gpus = atoi(ngpu);
     const char *slim = getenv("METAOPS_CUDA_SMALL_BACK_LIMIT");
     if (slim && atol(slim) >= 0) g_small_limit = (size_t)atol(slim);
+    const char *clim = getenv("METAOPS_CUDA_CTRL_COPY_LIMIT");
+    if (clim && atol(clim) >= 0) g_ctrl_copy_limit = (size_t)atol(clim);
     const char *rmib = getenv("METAOPS_CUDA_RING_MIB");
     if (rmib && atoi(rmib) > 0) g_ring_bytes = (size_t)atoi(rmib) * 1024ULL * 1024ULL;
     const char *tr = getenv("METAOPS_CUDA_TRACE");
@@ -380,6 +388,7 @@ typedef struct VAlloc {
     void *ptr;
     size_t size;
     int is_large;
+    int has_real_data;
     int is_host;
     int device;
     struct VAlloc *next;
@@ -402,6 +411,7 @@ static void record_alloc_locked(void *ptr, size_t size, int is_large, int is_hos
     node->ptr = ptr;
     node->size = size;
     node->is_large = is_large;
+    node->has_real_data = is_large ? 0 : 1;
     node->is_host = is_host;
     node->device = dev;
     size_t h = ptr_hash(ptr);
@@ -764,27 +774,68 @@ cudaError_t cudaMemGetInfo(size_t *free_mem, size_t *total_mem) {
     return 0;
 }
 
+static void mark_alloc_has_real_data(const void *ptr) {
+    if (!ptr) return;
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a = find_alloc_containing_locked(ptr);
+    if (a) a->has_real_data = 1;
+    pthread_mutex_unlock(&g_state_mu);
+}
+
 static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
     if (!dst || !src || count == 0) return;
     ensure_init();
     int src_large = 0, dst_large = 0;
+    int src_has_real = 1;
     pthread_mutex_lock(&g_state_mu);
     VAlloc *sa = find_alloc_containing_locked(src);
     VAlloc *da = find_alloc_containing_locked(dst);
     src_large = (sa && sa->is_large);
     dst_large = (da && da->is_large);
-    if (kind == 1) g_stats.h2d_bytes += count;
-    else if (kind == 2) g_stats.d2h_bytes += count;
-    else if (kind == 3) g_stats.d2d_bytes += count;
+    src_has_real = (!sa || !sa->is_large || sa->has_real_data);
+    if (kind == 4) { /* cudaMemcpyDefault: infer direction from pointer ownership */
+        int src_dev = (sa && !sa->is_host);
+        int dst_dev = (da && !da->is_host);
+        if (!src_dev && dst_dev) kind = 1;
+        else if (src_dev && !dst_dev) kind = 2;
+        else if (src_dev && dst_dev) kind = 3;
+        else kind = 0;
+    }
+    if (kind == 1) {
+        g_stats.h2d_bytes += count;
+        if (da && count <= g_ctrl_copy_limit) da->has_real_data = 1;
+    } else if (kind == 2) {
+        g_stats.d2h_bytes += count;
+    } else if (kind == 3) {
+        g_stats.d2d_bytes += count;
+        if (da && src_has_real && count <= g_ctrl_copy_limit) da->has_real_data = 1;
+    }
     pthread_mutex_unlock(&g_state_mu);
 
-    /* Keep zero-RSS on large virtual GPU pools: only copy real bytes when both sides are small/host */
-    if (dst_large && count > g_small_limit) {
-        return; /* drop huge H2D / D2D weight payload into virtual GPU without faulting RAM */
+    /* Decoupled zero-RSS policy:
+     *   - Keep 4 MiB vmem_alloc threshold so all 20 MiB+ CUDACachingAllocator segments stay zero-RSS mmap.
+     *   - Allow H2D (kind==1) up to g_ctrl_copy_limit (64 MiB) so large pickled DCP Metadata round-trips
+     *     losslessly (Linux MAP_NORESERVE faults only the exact touched 4 KiB pages).
+     *   - Drop huge H2D (> 64 MiB) and untouched large D2D/D2H (> 4 MiB with has_real_data==0) zero-RSS. */
+    if (kind == 1) {
+        if (dst_large && count > g_ctrl_copy_limit) return;
+        memcpy(dst, src, count);
+        return;
     }
-    if (src_large && count > g_small_limit) {
-        /* Large D2H (e.g. checkpoint save): fill host dst from bounded zero/ring without touching virtual GPU pages */
-        memset(dst, 0, count);
+    if (kind == 2) {
+        if (src_large && !src_has_real && count > g_small_limit) {
+            memset(dst, 0, count);
+            return;
+        }
+        if (src_large && count > g_ctrl_copy_limit) {
+            memset(dst, 0, count);
+            return;
+        }
+        memcpy(dst, src, count);
+        return;
+    }
+    /* kind == 3 (D2D) or default */
+    if ((dst_large || src_large) && (!src_has_real || count > g_ctrl_copy_limit) && count > g_small_limit) {
         return;
     }
     memcpy(dst, src, count);
@@ -1789,10 +1840,222 @@ typedef struct MetaNcclComm {
     int rank;
     char shm_name[96];
     MetaShmComm *shm;
+    /* Cross-host TCP star-topology transport (auto-enabled for multi-node or METAOPS_NCCL_TCP=1) */
+    int is_tcp;
+    int tcp_listen_fd;
+    int tcp_root_fd;
+    int *tcp_peers;
 } MetaNcclComm;
 typedef MetaNcclComm *ncclComm_t;
 
 static uint64_t g_nccl_uid_seq = 0;
+
+/* Pending TCP listeners created by ncclGetUniqueId (consumed by rank 0 in ncclCommInitRank) */
+#define MAX_TCP_LISTENERS 64
+typedef struct TcpListenerSlot {
+    int port;
+    int fd;
+} TcpListenerSlot;
+static TcpListenerSlot g_tcp_listeners[MAX_TCP_LISTENERS];
+static pthread_mutex_t g_tcp_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int tcp_send_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int tcp_recv_all(int fd, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static void tcp_set_nodelay(int fd) {
+    int flag = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+}
+
+static int should_use_tcp_nccl(void) {
+    const char *env = getenv("METAOPS_NCCL_TCP");
+    if (env && atoi(env) != 0) return 1;
+    if (env && strcmp(env, "0") == 0) return 0;
+    const char *ws = getenv("WORLD_SIZE");
+    const char *lws = getenv("LOCAL_WORLD_SIZE");
+    if (ws && lws && atoi(ws) > atoi(lws) && atoi(lws) > 0) return 1;
+    return 0;
+}
+
+static void resolve_advertise_ip(char *out, size_t cap) {
+    const char *ip = getenv("METAOPS_NCCL_IF_IP");
+    if (!ip || !ip[0]) ip = getenv("MASTER_ADDR");
+    if (!ip || !ip[0]) ip = "127.0.0.1";
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) == 1) {
+        snprintf(out, cap, "%s", ip);
+        return;
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(ip, NULL, &hints, &res) == 0 && res) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap);
+        freeaddrinfo(res);
+        return;
+    }
+    snprintf(out, cap, "127.0.0.1");
+}
+
+static int create_tcp_listener(int *out_port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 1024) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return -1;
+    }
+    int port = (int)ntohs(addr.sin_port);
+    pthread_mutex_lock(&g_tcp_mu);
+    for (int i = 0; i < MAX_TCP_LISTENERS; ++i) {
+        if (g_tcp_listeners[i].fd == 0) {
+            g_tcp_listeners[i].port = port;
+            g_tcp_listeners[i].fd = fd;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tcp_mu);
+    if (out_port) *out_port = port;
+    return fd;
+}
+
+static int take_tcp_listener(int port) {
+    int fd = -1;
+    pthread_mutex_lock(&g_tcp_mu);
+    for (int i = 0; i < MAX_TCP_LISTENERS; ++i) {
+        if (g_tcp_listeners[i].port == port && g_tcp_listeners[i].fd > 0) {
+            fd = g_tcp_listeners[i].fd;
+            g_tcp_listeners[i].fd = 0;
+            g_tcp_listeners[i].port = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tcp_mu);
+    return fd;
+}
+
+static void tcp_barrier(ncclComm_t comm) {
+    if (!comm || !comm->is_tcp || comm->nranks <= 1) return;
+    unsigned char tok = 1;
+    if (comm->rank == 0) {
+        for (int r = 1; r < comm->nranks; ++r) {
+            if (comm->tcp_peers && comm->tcp_peers[r] >= 0) {
+                tcp_recv_all(comm->tcp_peers[r], &tok, 1);
+            }
+        }
+        tok = 2;
+        for (int r = 1; r < comm->nranks; ++r) {
+            if (comm->tcp_peers && comm->tcp_peers[r] >= 0) {
+                tcp_send_all(comm->tcp_peers[r], &tok, 1);
+            }
+        }
+    } else if (comm->tcp_root_fd >= 0) {
+        tcp_send_all(comm->tcp_root_fd, &tok, 1);
+        tcp_recv_all(comm->tcp_root_fd, &tok, 1);
+    }
+}
+
+static void init_tcp_comm(MetaNcclComm *c, const char *ip, int port) {
+    c->is_tcp = 1;
+    c->tcp_listen_fd = -1;
+    c->tcp_root_fd = -1;
+    if (c->nranks <= 1) {
+        int lfd = take_tcp_listener(port);
+        if (lfd >= 0) close(lfd);
+        return;
+    }
+    if (c->rank == 0) {
+        int lfd = take_tcp_listener(port);
+        if (lfd < 0) return;
+        c->tcp_listen_fd = lfd;
+        c->tcp_peers = (int *)malloc((size_t)c->nranks * sizeof(int));
+        if (!c->tcp_peers) return;
+        for (int i = 0; i < c->nranks; ++i) c->tcp_peers[i] = -1;
+        int accepted = 0;
+        while (accepted < c->nranks - 1) {
+            int pfd = accept(lfd, NULL, NULL);
+            if (pfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            tcp_set_nodelay(pfd);
+            int32_t rrank = -1;
+            if (tcp_recv_all(pfd, &rrank, sizeof(rrank)) == 0 && rrank > 0 && rrank < c->nranks) {
+                c->tcp_peers[rrank] = pfd;
+                accepted++;
+            } else {
+                close(pfd);
+            }
+        }
+        /* Wait until all ranks finish connecting before releasing */
+        tcp_barrier(c);
+    } else {
+        struct sockaddr_in saddr;
+        memset(&saddr, 0, sizeof(saddr));
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons((uint16_t)port);
+        inet_pton(AF_INET, ip, &saddr.sin_addr);
+        for (int retry = 0; retry < 30000; ++retry) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) break;
+            if (connect(fd, (struct sockaddr *)&saddr, sizeof(saddr)) == 0) {
+                tcp_set_nodelay(fd);
+                int32_t my_r = (int32_t)c->rank;
+                if (tcp_send_all(fd, &my_r, sizeof(my_r)) == 0) {
+                    c->tcp_root_fd = fd;
+                    tcp_barrier(c);
+                    return;
+                }
+            }
+            close(fd);
+            usleep(1000);
+        }
+    }
+}
 
 static size_t nccl_dtype_bytes(int dt) {
     /* ncclInt8=0, ncclUint8=1, ncclInt32=2, ncclUint32=3, ncclInt64=4, ncclUint64=5,
@@ -2005,6 +2268,15 @@ ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId) {
     ensure_init();
     if (uniqueId) {
         memset(uniqueId, 0, sizeof(*uniqueId));
+        if (should_use_tcp_nccl()) {
+            int port = 0;
+            if (create_tcp_listener(&port) >= 0 && port > 0) {
+                char ip[64] = {0};
+                resolve_advertise_ip(ip, sizeof(ip));
+                snprintf(uniqueId->internal, sizeof(uniqueId->internal), "tcp://%s:%d", ip, port);
+                return 0;
+            }
+        }
         uint64_t seq = __atomic_add_fetch(&g_nccl_uid_seq, 1, __ATOMIC_RELAXED);
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2020,7 +2292,15 @@ ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId,
     if (c) {
         c->nranks = nranks > 0 ? nranks : 1;
         c->rank = rank;
-        if (commId.internal[0] == '/') {
+        c->tcp_listen_fd = -1;
+        c->tcp_root_fd = -1;
+        if (strncmp(commId.internal, "tcp://", 6) == 0) {
+            char ip[64] = {0};
+            int port = 0;
+            if (sscanf(commId.internal + 6, "%63[^:]:%d", ip, &port) == 2 && port > 0) {
+                init_tcp_comm(c, ip, port);
+            }
+        } else if (commId.internal[0] == '/') {
             snprintf(c->shm_name, sizeof(c->shm_name), "%.95s", commId.internal);
             c->shm = attach_shm_comm(c->shm_name, c->nranks);
         }
@@ -2071,6 +2351,16 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t *err) { (void)c
 ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     record_api_call("ncclCommDestroy");
     if (comm) {
+        if (comm->is_tcp) {
+            if (comm->tcp_peers) {
+                for (int r = 1; r < comm->nranks; ++r) {
+                    if (comm->tcp_peers[r] >= 0) close(comm->tcp_peers[r]);
+                }
+                free(comm->tcp_peers);
+            }
+            if (comm->tcp_listen_fd >= 0) close(comm->tcp_listen_fd);
+            if (comm->tcp_root_fd >= 0) close(comm->tcp_root_fd);
+        }
         if (comm->shm) {
             int last = 0;
             pthread_mutex_lock(&comm->shm->mu);
@@ -2119,8 +2409,37 @@ static int is_small_readable(const void *p) {
 }
 
 static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, size_t bytes) {
-    if (!comm || !comm->shm || comm->nranks <= 1) return;
+    if (!comm || comm->nranks <= 1) return;
     int me = comm->rank;
+    if (comm->is_tcp) {
+        int fd = -1;
+        if (me == 0 && peer > 0 && peer < comm->nranks && comm->tcp_peers) {
+            fd = comm->tcp_peers[peer];
+        } else if (me > 0 && peer == 0) {
+            fd = comm->tcp_root_fd;
+        }
+        if (fd < 0) return;
+        uint64_t avail = 0;
+        if (tcp_recv_all(fd, &avail, sizeof(avail)) != 0 || avail == 0) return;
+        size_t copy_n = bytes < (size_t)avail ? bytes : (size_t)avail;
+        if (copy_n > 0 && recvbuff && is_small_readable(recvbuff)) {
+            if (tcp_recv_all(fd, recvbuff, copy_n) == 0) {
+                mark_alloc_has_real_data(recvbuff);
+            }
+        } else {
+            copy_n = 0;
+        }
+        /* Drain any trailing bytes to keep the TCP stream framed */
+        size_t rem = (size_t)avail - copy_n;
+        unsigned char discard[4096];
+        while (rem > 0) {
+            size_t chunk = rem < sizeof(discard) ? rem : sizeof(discard);
+            if (tcp_recv_all(fd, discard, chunk) != 0) break;
+            rem -= chunk;
+        }
+        return;
+    }
+    if (!comm->shm) return;
     if (me < 0 || me >= META_NCCL_MAX_RANKS || peer < 0 || peer >= META_NCCL_MAX_RANKS) return;
     MetaShmComm *s = comm->shm;
     pthread_mutex_lock(&s->mu);
@@ -2140,6 +2459,7 @@ static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, siz
     size_t copy_n = bytes < avail ? bytes : avail;
     if (copy_n > 0 && copy_n <= META_NCCL_P2P_SLOT_BYTES && recvbuff && is_small_readable(recvbuff)) {
         memcpy(recvbuff, s->p2p_slots[found].buf, copy_n);
+        mark_alloc_has_real_data(recvbuff);
     }
     s->p2p_slots[found].used = 0;
     pthread_cond_broadcast(&s->cv);
@@ -2176,11 +2496,36 @@ ncclResult_t ncclAllReduce(const void *sendbuff, void *recvbuff, size_t count, i
     record_api_call("ncclAllReduce");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            if (comm->rank == 0) {
+                unsigned char *buf = (unsigned char *)malloc(bytes * (size_t)comm->nranks);
+                if (buf) {
+                    memcpy(buf, sendbuff, bytes);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_recv_all(comm->tcp_peers[r], buf + (size_t)r * bytes, bytes);
+                    }
+                    reduce_shm_slots(recvbuff, buf, count, comm->nranks, dt, op);
+                    mark_alloc_has_real_data(recvbuff);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_send_all(comm->tcp_peers[r], recvbuff, bytes);
+                    }
+                    free(buf);
+                }
+            } else if (comm->tcp_root_fd >= 0) {
+                tcp_send_all(comm->tcp_root_fd, sendbuff, bytes);
+                tcp_recv_all(comm->tcp_root_fd, recvbuff, bytes);
+                mark_alloc_has_real_data(recvbuff);
+            }
+        } else {
+            tcp_barrier(comm);
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
             memcpy(comm->shm->data + (size_t)comm->rank * bytes, sendbuff, bytes);
             shm_barrier(comm->shm, comm->nranks);
             reduce_shm_slots(recvbuff, comm->shm->data, count, comm->nranks, dt, op);
+            mark_alloc_has_real_data(recvbuff);
             shm_barrier(comm->shm, comm->nranks);
         } else {
             shm_barrier(comm->shm, comm->nranks);
@@ -2197,17 +2542,43 @@ ncclResult_t ncclAllGather(const void *sendbuff, void *recvbuff, size_t sendcoun
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
     size_t send_bytes = sendcount * nccl_dtype_bytes(dt);
     size_t total_bytes = send_bytes * (size_t)nr;
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        if (total_bytes > 0 && total_bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            if (comm->rank == 0) {
+                unsigned char *buf = (unsigned char *)malloc(total_bytes);
+                if (buf) {
+                    memcpy(buf, sendbuff, send_bytes);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_recv_all(comm->tcp_peers[r], buf + (size_t)r * send_bytes, send_bytes);
+                    }
+                    memcpy(recvbuff, buf, total_bytes);
+                    mark_alloc_has_real_data(recvbuff);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_send_all(comm->tcp_peers[r], buf, total_bytes);
+                    }
+                    free(buf);
+                }
+            } else if (comm->tcp_root_fd >= 0) {
+                tcp_send_all(comm->tcp_root_fd, sendbuff, send_bytes);
+                tcp_recv_all(comm->tcp_root_fd, recvbuff, total_bytes);
+                mark_alloc_has_real_data(recvbuff);
+            }
+        } else {
+            tcp_barrier(comm);
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         if (total_bytes > 0 && total_bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
             memcpy(comm->shm->data + (size_t)comm->rank * send_bytes, sendbuff, send_bytes);
             shm_barrier(comm->shm, comm->nranks);
             memcpy(recvbuff, comm->shm->data, total_bytes);
+            mark_alloc_has_real_data(recvbuff);
             shm_barrier(comm->shm, comm->nranks);
         } else {
             shm_barrier(comm->shm, comm->nranks);
         }
     } else if (sendbuff && recvbuff && send_bytes > 0 && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
         memcpy(recvbuff, sendbuff, send_bytes);
+        mark_alloc_has_real_data(recvbuff);
     }
     record_nccl_op(comm, sendcount * (size_t)nr, dt, 0);
     return 0;
@@ -2218,7 +2589,42 @@ ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recv
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
     size_t recv_bytes = recvcount * nccl_dtype_bytes(dt);
     size_t total_bytes = recv_bytes * (size_t)nr;
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        if (total_bytes > 0 && total_bytes * (size_t)nr <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
+            if (comm->rank == 0) {
+                unsigned char *all = (unsigned char *)malloc(total_bytes * (size_t)nr);
+                unsigned char *tmp = (unsigned char *)malloc(recv_bytes * (size_t)nr);
+                unsigned char *out = (unsigned char *)malloc(recv_bytes);
+                if (all && tmp && out) {
+                    memcpy(all, sendbuff, total_bytes);
+                    for (int r = 1; r < nr; ++r) {
+                        tcp_recv_all(comm->tcp_peers[r], all + (size_t)r * total_bytes, total_bytes);
+                    }
+                    for (int dst_r = 0; dst_r < nr; ++dst_r) {
+                        for (int src_r = 0; src_r < nr; ++src_r) {
+                            memcpy(tmp + (size_t)src_r * recv_bytes,
+                                   all + (size_t)src_r * total_bytes + (size_t)dst_r * recv_bytes,
+                                   recv_bytes);
+                        }
+                        if (dst_r == 0) {
+                            reduce_shm_slots(recvbuff, tmp, recvcount, nr, dt, op);
+                            mark_alloc_has_real_data(recvbuff);
+                        } else {
+                            reduce_shm_slots(out, tmp, recvcount, nr, dt, op);
+                            tcp_send_all(comm->tcp_peers[dst_r], out, recv_bytes);
+                        }
+                    }
+                }
+                free(all); free(tmp); free(out);
+            } else if (comm->tcp_root_fd >= 0) {
+                tcp_send_all(comm->tcp_root_fd, sendbuff, total_bytes);
+                tcp_recv_all(comm->tcp_root_fd, recvbuff, recv_bytes);
+                mark_alloc_has_real_data(recvbuff);
+            }
+        } else {
+            tcp_barrier(comm);
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         if (total_bytes > 0 && total_bytes * (size_t)nr <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff) && is_small_readable(recvbuff)) {
             /* Copy each rank's full sendbuff and reduce only this rank's slice */
             memcpy(comm->shm->data + (size_t)comm->rank * total_bytes, sendbuff, total_bytes);
@@ -2231,6 +2637,7 @@ ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recv
                            recv_bytes);
                 }
                 reduce_shm_slots(recvbuff, tmp, recvcount, nr, dt, op);
+                mark_alloc_has_real_data(recvbuff);
                 free(tmp);
             }
             shm_barrier(comm->shm, comm->nranks);
@@ -2247,13 +2654,38 @@ ncclResult_t ncclBroadcast(const void *sendbuff, void *recvbuff, size_t count, i
     record_api_call("ncclBroadcast");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        if (bytes > 0 && bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(recvbuff)) {
+            if (comm->rank == 0) {
+                unsigned char *buf = (unsigned char *)malloc(bytes);
+                if (buf) {
+                    if (root == 0 && sendbuff) memcpy(buf, sendbuff, bytes);
+                    else if (root > 0 && root < comm->nranks) tcp_recv_all(comm->tcp_peers[root], buf, bytes);
+                    memcpy(recvbuff, buf, bytes);
+                    mark_alloc_has_real_data(recvbuff);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_send_all(comm->tcp_peers[r], buf, bytes);
+                    }
+                    free(buf);
+                }
+            } else if (comm->tcp_root_fd >= 0) {
+                if (comm->rank == root && sendbuff) {
+                    tcp_send_all(comm->tcp_root_fd, sendbuff, bytes);
+                }
+                tcp_recv_all(comm->tcp_root_fd, recvbuff, bytes);
+                mark_alloc_has_real_data(recvbuff);
+            }
+        } else {
+            tcp_barrier(comm);
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         if (bytes > 0 && bytes <= META_NCCL_SHM_DATA_BYTES && is_small_readable(recvbuff)) {
             if (comm->rank == root && sendbuff && is_small_readable(sendbuff)) {
                 memcpy(comm->shm->data, sendbuff, bytes);
             }
             shm_barrier(comm->shm, comm->nranks);
             memcpy(recvbuff, comm->shm->data, bytes);
+            mark_alloc_has_real_data(recvbuff);
             shm_barrier(comm->shm, comm->nranks);
         } else {
             shm_barrier(comm->shm, comm->nranks);
@@ -2271,12 +2703,42 @@ ncclResult_t ncclReduce(const void *sendbuff, void *recvbuff, size_t count, int 
     record_api_call("ncclReduce");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff)) {
+            if (comm->rank == 0) {
+                unsigned char *buf = (unsigned char *)malloc(bytes * (size_t)comm->nranks);
+                unsigned char *out = (unsigned char *)malloc(bytes);
+                if (buf && out) {
+                    memcpy(buf, sendbuff, bytes);
+                    for (int r = 1; r < comm->nranks; ++r) {
+                        tcp_recv_all(comm->tcp_peers[r], buf + (size_t)r * bytes, bytes);
+                    }
+                    reduce_shm_slots(out, buf, count, comm->nranks, dt, op);
+                    if (root == 0 && recvbuff) {
+                        memcpy(recvbuff, out, bytes);
+                        mark_alloc_has_real_data(recvbuff);
+                    } else if (root > 0 && root < comm->nranks) {
+                        tcp_send_all(comm->tcp_peers[root], out, bytes);
+                    }
+                }
+                free(buf); free(out);
+            } else if (comm->tcp_root_fd >= 0) {
+                tcp_send_all(comm->tcp_root_fd, sendbuff, bytes);
+                if (comm->rank == root && recvbuff) {
+                    tcp_recv_all(comm->tcp_root_fd, recvbuff, bytes);
+                    mark_alloc_has_real_data(recvbuff);
+                }
+            }
+        } else {
+            tcp_barrier(comm);
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         if (bytes > 0 && bytes * (size_t)comm->nranks <= META_NCCL_SHM_DATA_BYTES && is_small_readable(sendbuff)) {
             memcpy(comm->shm->data + (size_t)comm->rank * bytes, sendbuff, bytes);
             shm_barrier(comm->shm, comm->nranks);
             if (comm->rank == root && recvbuff && is_small_readable(recvbuff)) {
                 reduce_shm_slots(recvbuff, comm->shm->data, count, comm->nranks, dt, op);
+                mark_alloc_has_real_data(recvbuff);
             }
             shm_barrier(comm->shm, comm->nranks);
         } else {
@@ -2292,7 +2754,9 @@ ncclResult_t ncclAlltoAll(const void *sendbuff, void *recvbuff, size_t count, in
     record_api_call("ncclAlltoAll");
     (void)sendbuff; (void)recvbuff; (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        tcp_barrier(comm);
+    } else if (comm && comm->shm && comm->nranks > 1) {
         shm_barrier(comm->shm, comm->nranks);
     }
     record_nccl_op(comm, count * (size_t)nr, dt, 0);
@@ -2302,7 +2766,22 @@ ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, nccl
     record_api_call("ncclSend");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && comm->is_tcp && comm->nranks > 1) {
+        int me = comm->rank;
+        int fd = -1;
+        if (me == 0 && peer > 0 && peer < comm->nranks && comm->tcp_peers) {
+            fd = comm->tcp_peers[peer];
+        } else if (me > 0 && peer == 0) {
+            fd = comm->tcp_root_fd;
+        }
+        if (fd >= 0) {
+            uint64_t send_n = (bytes > 0 && bytes <= META_NCCL_P2P_SLOT_BYTES && sendbuff && is_small_readable(sendbuff))
+                              ? (uint64_t)bytes : 0;
+            if (tcp_send_all(fd, &send_n, sizeof(send_n)) == 0 && send_n > 0) {
+                tcp_send_all(fd, sendbuff, (size_t)send_n);
+            }
+        }
+    } else if (comm && comm->shm && comm->nranks > 1) {
         int me = comm->rank;
         if (me >= 0 && me < META_NCCL_MAX_RANKS && peer >= 0 && peer < META_NCCL_MAX_RANKS) {
             MetaShmComm *s = comm->shm;
@@ -2339,7 +2818,7 @@ ncclResult_t ncclRecv(void *recvbuff, size_t count, int dt, int peer, ncclComm_t
     record_api_call("ncclRecv");
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
-    if (comm && comm->shm && comm->nranks > 1) {
+    if (comm && (comm->is_tcp || comm->shm) && comm->nranks > 1) {
         if (t_nccl_group_depth > 0 && t_num_pending_recvs < MAX_PENDING_RECVS) {
             t_pending_recvs[t_num_pending_recvs].comm = comm;
             t_pending_recvs[t_num_pending_recvs].peer = peer;
