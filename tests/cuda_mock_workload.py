@@ -1,0 +1,210 @@
+"""Independent calls to every current public Mock Runtime/Driver export.
+
+This workload never reads the recorder or implementation. Both threads call the
+same explicit table; expected order is recorded immediately before each call.
+The test checks that this inventory equals the built library's public exports.
+"""
+
+import ctypes as C
+import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+
+class Dim3(C.Structure):
+    _fields_ = [(name, C.c_uint) for name in ("x", "y", "z")]
+
+
+def workload(role, barrier):
+    runtime = C.CDLL("libcudart.so.12", use_errno=True)
+    driver = C.CDLL("libcuda.so.1", use_errno=True)
+    assert runtime.metaops_cuda_call_log_set_thread_role(role.encode()) == 0
+    expected, returns = [], []
+    # Scratch outputs are per-thread. Events and stream handles used here may be
+    # NULL; allocated memory, modules and graphs have paired destruction calls.
+    integer, wide, size = C.c_int(), C.c_uint64(), C.c_size_t()
+    pointer, device_ptr, host_ptr = C.c_void_p(), C.c_void_p(), C.c_void_p()
+    module, graph, graph_exec = C.c_void_p(), C.c_void_p(), C.c_void_p()
+    text = C.c_char_p()
+    scratch = C.create_string_buffer(4096)
+    uint64 = C.c_uint64
+    size_t = C.c_size_t
+    ref = C.byref
+
+    def call(name, *args, result=0):
+        lib = runtime if name.startswith("cuda") else driver
+        domain = "cuda_runtime" if name.startswith("cuda") else "cuda_driver"
+        expected.append(f"{domain}:{name}")
+        function = getattr(lib, name)
+        if name in ("cudaGetErrorName", "cudaGetErrorString"):
+            function.restype = C.c_char_p
+        value = function(*args)
+        assert value == result, (name, value, result)
+        returns.append(value.decode() if isinstance(value, bytes) else value)
+
+    def callback(stream, error, data):
+        call("cuCtxSynchronize")
+
+    cb = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_void_p)(callback)
+    barrier.wait()
+    call("cudaGetDeviceCount", ref(integer))
+    call("cudaSetDevice", 0)
+    call("cudaGetDevice", ref(integer))
+    call("cudaGetDeviceProperties", scratch, 0)
+    call("cudaGetDeviceProperties_v2", scratch, 0)
+    call("cudaDeviceGetAttribute", ref(integer), 75, 0)
+    call("cudaDeviceGetPCIBusId", scratch, 64, 0)
+    call("cudaDeviceCanAccessPeer", ref(integer), 0, 0)
+    call("cudaDeviceEnablePeerAccess", 0, 0)
+    call("cudaDeviceGetStreamPriorityRange", ref(integer), ref(integer))
+    call("cudaDeviceGetDefaultMemPool", ref(pointer), 0)
+    call("cudaDeviceSynchronize")
+    call("cudaDriverGetVersion", ref(integer))
+    call("cudaRuntimeGetVersion", ref(integer))
+    call("cudaGetLastError")
+    call("cudaPeekAtLastError")
+    call("cudaGetErrorName", 0, result=b"cudaSuccess")
+    call("cudaGetErrorString", 0, result=b"no error")
+    call("cudaMalloc", ref(device_ptr), size_t(64))
+    call("cudaFree", device_ptr)
+    call("cudaMallocAsync", ref(device_ptr), size_t(64), None)
+    call("cudaFreeAsync", device_ptr, None)
+    call("cudaHostAlloc", ref(host_ptr), size_t(64), 0)
+    call("cudaFreeHost", host_ptr)
+    call("cudaMallocHost", ref(host_ptr), size_t(64))
+    call("cudaHostRegister", host_ptr, size_t(64), 0)
+    call("cudaHostUnregister", host_ptr)
+    call("cudaFreeHost", host_ptr)
+    call("cudaMemGetInfo", ref(size), ref(size))
+    call("cudaMemcpy", scratch, scratch, size_t(0), 1)
+    call("cudaMemcpyAsync", scratch, scratch, size_t(0), 1, None)
+    call("cudaMemcpyPeerAsync", scratch, 0, scratch, 0, size_t(0), None)
+    call("cudaMemcpyToSymbol", None, scratch, size_t(0), size_t(0), 1)
+    call("cudaMemset", scratch, 0, size_t(16))
+    call("cudaMemsetAsync", scratch, 0, size_t(16), None)
+    call("cudaPointerGetAttributes", scratch, None)
+    call("cudaMemPoolGetAttribute", None, 0, ref(wide))
+    call("cudaMemPoolSetAttribute", None, 0, ref(wide))
+    call("cudaMemPoolSetAccess", None, None, size_t(0))
+    call("cudaMemPoolTrimTo", None, size_t(0))
+    call("cudaIpcGetMemHandle", scratch, None)
+    call("cudaIpcOpenMemHandle", ref(pointer), scratch, 0)
+    call("cudaIpcCloseMemHandle", pointer)
+    call("cudaIpcGetEventHandle", scratch, None)
+    call("cudaIpcOpenEventHandle", ref(pointer), scratch)
+    call("cudaEventDestroy", pointer)
+    for name, args in (("cudaStreamCreate", ()), ("cudaStreamCreateWithFlags", (0,)),
+                       ("cudaStreamCreateWithPriority", (0, 0))):
+        call(name, ref(pointer), *args)
+        call("cudaStreamDestroy", pointer)
+    call("cudaStreamSynchronize", None)
+    call("cudaStreamQuery", None)
+    call("cudaStreamWaitEvent", None, None, 0)
+    call("cudaStreamAddCallback", None, cb, None, 0)
+    call("cudaEventCreate", ref(pointer))
+    call("cudaEventRecord", pointer, None)
+    call("cudaEventRecordWithFlags", pointer, None, 0)
+    call("cudaEventSynchronize", pointer)
+    call("cudaEventQuery", pointer)
+    call("cudaEventElapsedTime", ref(C.c_float()), pointer, pointer)
+    call("cudaEventDestroy", pointer)
+    call("cudaEventCreateWithFlags", ref(pointer), 2)
+    call("cudaEventDestroy", pointer)
+    call("cudaStreamBeginCapture", None, 0)
+    call("cudaStreamIsCapturing", None, ref(integer))
+    call("cudaStreamGetCaptureInfo_v2", None, ref(integer), ref(wide), ref(pointer), ref(pointer), ref(size))
+    call("cudaThreadExchangeStreamCaptureMode", ref(integer))
+    call("cudaStreamEndCapture", None, ref(graph))
+    call("cudaGraphInstantiateWithFlags", ref(graph_exec), graph, uint64(0))
+    call("cudaGraphLaunch", graph_exec, None)
+    call("cudaGraphGetNodes", graph, None, ref(size))
+    call("cudaGraphNodeGetDependencies", None, None, ref(size))
+    call("cudaGraphDebugDotPrint", graph, b"unused.dot", 0)
+    call("cudaGraphExecDestroy", graph_exec)
+    call("cudaGraphDestroy", graph)
+    call("cudaLaunchKernel", None, Dim3(1, 1, 1), Dim3(1, 1, 1), None, size_t(0), None)
+    call("cudaLaunchKernelExC", None, None, None)
+    call("cudaFuncGetAttributes", scratch, None)
+    call("cudaFuncSetAttribute", None, 0, 0)
+    call("cudaGetSymbolAddress", ref(pointer), None)
+    call("cudaOccupancyMaxActiveBlocksPerMultiprocessor", ref(integer), None, 32, size_t(0))
+    call("cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags", ref(integer), None, 32, size_t(0), 0)
+
+    call("cuInit", 0)
+    call("cuDriverGetVersion", ref(integer))
+    call("cuDeviceGetCount", ref(integer))
+    call("cuDeviceGet", ref(integer), 0)
+    call("cuDeviceGetName", scratch, 64, 0)
+    call("cuDeviceGetAttribute", ref(integer), 75, 0)
+    call("cuDeviceTotalMem_v2", ref(size), 0)
+    call("cuDevicePrimaryCtxRetain", ref(pointer), 0)
+    call("cuDevicePrimaryCtxRelease", 0)
+    call("cuDevicePrimaryCtxRelease_v2", 0)
+    call("cuDevicePrimaryCtxGetState", 0, ref(integer), ref(integer))
+    call("cuCtxGetCurrent", ref(pointer))
+    call("cuCtxSetCurrent", pointer)
+    call("cuCtxGetDevice", ref(integer))
+    call("cuCtxSynchronize")
+    call("cuGetErrorString", 0, ref(text))
+    call("cuGetErrorName", 0, ref(text))
+    call("cuMemAlloc_v2", ref(wide), size_t(64))
+    call("cuMemGetAddressRange_v2", ref(C.c_uint64()), ref(size), wide)
+    call("cuPointerGetAttribute", ref(integer), 0, wide)
+    call("cuMemFree_v2", wide)
+    call("cuMemGetInfo_v2", ref(size), ref(size))
+    call("cuMemAddressReserve", ref(wide), size_t(64), size_t(0), uint64(0), uint64(0))
+    call("cuMemAddressFree", wide, size_t(64))
+    call("cuMemCreate", ref(wide), size_t(64), None, uint64(0))
+    call("cuMemMap", uint64(0), size_t(64), size_t(0), wide, uint64(0))
+    call("cuMemUnmap", uint64(0), size_t(64))
+    call("cuMemRelease", wide)
+    call("cuMemRetainAllocationHandle", ref(wide), None)
+    call("cuMemSetAccess", uint64(0), size_t(0), None, size_t(0))
+    call("cuMemGetAllocationGranularity", ref(size), None, 0)
+    call("cuModuleLoad", ref(module), b"unused.ptx")
+    call("cuModuleUnload", module)
+    call("cuModuleLoadData", ref(module), None)
+    call("cuModuleUnload", module)
+    call("cuModuleLoadDataEx", ref(module), None, 0, None, None)
+    call("cuModuleGetFunction", ref(pointer), module, b"capture_test")
+    call("cuFuncGetAttribute", ref(integer), 0, pointer)
+    call("cuFuncSetAttribute", pointer, 0, 0)
+    call("cuFuncSetCacheConfig", pointer, 0)
+    call("cuOccupancyMaxActiveBlocksPerMultiprocessor", ref(integer), pointer, 32, size_t(0))
+    call("cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags", ref(integer), pointer, 32, size_t(0), 0)
+    call("cuLaunchKernel", pointer, 1, 1, 1, 1, 1, 1, 0, None, None, None)
+    call("cuLaunchCooperativeKernel", pointer, 1, 1, 1, 1, 1, 1, 0, None, None)
+    call("cuLaunchKernelEx", None, pointer, None, None)
+    call("cuModuleUnload", module)
+    call("cuTensorMapEncodeTiled", scratch, 0, 0, None, None, None, None, None, 0, 0, 0, 0)
+    call("cuTensorMapEncodeIm2col", scratch, 0, 0, None, None, None, None, None, 0, 0, None, 0, 0, 0, 0)
+    call("cuTensorMapReplaceAddress", scratch, None)
+
+    # Each resolver is invoked, followed by the returned public Driver wrapper.
+    for resolver, args in (
+        ("cuGetProcAddress", (12000, uint64(0))),
+        ("cuGetProcAddress_v2", (12000, uint64(0), ref(integer))),
+        ("cudaGetDriverEntryPoint", (uint64(0), ref(integer))),
+        ("cudaGetDriverEntryPointByVersion", (12000, uint64(0), ref(integer))),
+    ):
+        call(resolver, b"cuCtxSynchronize", ref(pointer), *args)
+        expected.append("cuda_driver:cuCtxSynchronize")
+        assert C.CFUNCTYPE(C.c_int)(pointer.value)() == 0
+    # Repeated and failed entries must be present, without deduplication.
+    call("cudaMalloc", None, size_t(64), result=1)
+    call("cudaMallocAsync", None, size_t(64), None, result=1)
+    call("cuFuncGetAttribute", None, 0, None, result=1)
+    for _ in range(25):
+        call("cudaPeekAtLastError")
+        call("cuCtxSynchronize")
+    return {"tid": threading.get_native_id(), "expected": expected, "returns": returns}
+
+
+if __name__ == "__main__":
+    barrier = threading.Barrier(2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        execution = pool.submit(workload, "execute", barrier)
+        main = workload("main", barrier)
+        result = {"pid": os.getpid(), "threads": {"main": main, "execute": execution.result()}}
+    print(json.dumps(result))
