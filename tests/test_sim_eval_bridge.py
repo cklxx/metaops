@@ -26,7 +26,9 @@ def test_validate_allowed_dirs_rejects_metaops_overlap() -> None:
 
 def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> None:
     app_dir = tmp_path / "app"
+    lib_dir = tmp_path / "user_lib"
     app_dir.mkdir()
+    lib_dir.mkdir()
     script = app_dir / "train.py"
     script.write_text("print('ok')\n", encoding="utf-8")
     fake_so = tmp_path / "libmetaops_cuda.so"
@@ -36,6 +38,7 @@ def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> 
     cfg = SimEvalCaptureConfig(
         script_path=script,
         output_dir=out_dir,
+        allowed_dirs=(app_dir, lib_dir),
         runs=2,
         gpu_id="3",
         gpu_profile="h20",
@@ -51,7 +54,8 @@ def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> 
     assert real_argv[:4] == ["nsys", "profile", "-t", "cuda,nvtx,cublas,cudnn"]
     assert "LD_PRELOAD" not in real_env
     assert real_env["CUDA_VISIBLE_DEVICES"] == "3"
-    assert f"--allowed-dirs={app_dir.resolve()}" in real_argv
+    assert "--strict" in real_argv
+    assert f"--allowed-dirs={app_dir.resolve()}:{lib_dir.resolve()}" in real_argv
     assert real_argv[-2:] == ["--steps", "4"]
 
     sim_argv, sim_outer_env = build_zero_gpu_capture_cmd(

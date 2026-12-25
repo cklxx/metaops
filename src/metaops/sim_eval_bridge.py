@@ -93,17 +93,20 @@ def _callwatch_argv(
     script_path: Path,
     script_args: Sequence[str],
 ) -> list[str]:
-    allowed_csv = ",".join(str(d) for d in allowed_dirs)
+    allowed_spec = os.pathsep.join(str(d) for d in allowed_dirs)
     return [
         python_bin,
         "-m",
         "callwatch",
         "-q",
+        "--strict",
+        "--max-user-code-stack-length",
+        "-1",
         "-f",
         "json",
         "-o",
         str(cw_out_path),
-        f"--allowed-dirs={allowed_csv}",
+        f"--allowed-dirs={allowed_spec}",
         str(script_path),
         *script_args,
     ]
