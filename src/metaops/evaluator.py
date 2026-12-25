@@ -718,7 +718,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             if has_rt_corr:
                 rt_rows = conn.execute(
                     """
-                    SELECT r.start, r.end, s.value, r.correlationId
+                    SELECT r.start, r.end, r.globalTid, s.value, r.correlationId
                     FROM CUPTI_ACTIVITY_KIND_RUNTIME r
                     JOIN StringIds s ON r.nameId = s.id
                     WHERE ((r.globalTid >> 24) & 16777215) = ?
@@ -728,10 +728,10 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
                 ).fetchall()
             else:
                 rt_rows = [
-                    (st, en, val, -1)
-                    for st, en, val in conn.execute(
+                    (st, en, gtid, val, -1)
+                    for st, en, gtid, val in conn.execute(
                         """
-                        SELECT r.start, r.end, s.value
+                        SELECT r.start, r.end, r.globalTid, s.value
                         FROM CUPTI_ACTIVITY_KIND_RUNTIME r
                         JOIN StringIds s ON r.nameId = s.id
                         WHERE ((r.globalTid >> 24) & 16777215) = ?
@@ -804,7 +804,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
         is_lib_internal = [False] * n_rt
         nv_idx = 0
         n_nv = len(lib_nvtx_ranges)
-        for idx_r, (start_ns, end_ns, raw_name, corr_id) in enumerate(rt_rows):
+        for idx_r, (start_ns, end_ns, _tid, raw_name, corr_id) in enumerate(rt_rows):
             while nv_idx < n_nv and lib_nvtx_ranges[nv_idx][1] < start_ns:
                 nv_idx += 1
             in_lib = False
@@ -818,20 +818,37 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             if in_lib or (corr_id >= 0 and corr_id in cudnn_kernel_corrs):
                 is_lib_internal[idx_r] = True
 
-        # Walk immediately backward from each cuDNN v9 kernel launch over contiguous private
-        # scratchpad setup calls (`cudaFree`, `cudaMalloc`, small `cudaMemsetAsync <= 16 KiB`,
-        # and non-canonical query calls) belonging to the same `cudnnBackendExecute` invocation.
+        # Walk immediately backward on the same thread from each cuDNN v9 kernel launch over
+        # contiguous private scratchpad setup calls (`cudaFree`, `cudaMalloc`, small
+        # `cudaMemsetAsync <= 16 KiB`). Require a cuDNN handle-init marker before stripping
+        # `cudaMalloc`/`cudaFree`, and NEVER strip PyTorch CUDACachingAllocator `cudaMalloc`
+        # calls preceded by `cudaStreamIsCapturing*`.
+        cudnn_init_markers = (
+            "cuModuleLoadData",
+            "cuLibraryLoadData",
+            "cudaStreamCreateWithFlags",
+            "cudaHostAlloc",
+        )
         if cudnn_kernel_corrs:
-            for idx_r, (_, _, _, corr_id) in enumerate(rt_rows):
+            for idx_r, (_, _, tid, _, corr_id) in enumerate(rt_rows):
                 if corr_id not in cudnn_kernel_corrs:
                     continue
                 j = idx_r - 1
+                saw_cudnn_init = False
                 while j >= 0:
+                    if rt_rows[j][2] != tid:
+                        j -= 1
+                        continue
                     if is_lib_internal[j]:
                         j -= 1
                         continue
-                    prev_cname = canonicalize_cuda_api_name(rt_rows[j][2])
-                    prev_corr = rt_rows[j][3]
+                    raw_j = rt_rows[j][3]
+                    if any(raw_j.startswith(m) for m in cudnn_init_markers):
+                        saw_cudnn_init = True
+                        j -= 1
+                        continue
+                    prev_cname = canonicalize_cuda_api_name(raw_j)
+                    prev_corr = rt_rows[j][4]
                     if prev_cname not in CANONICAL_RUNTIME_APIS:
                         j -= 1
                         continue
@@ -840,8 +857,20 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
                         j -= 1
                         continue
                     if prev_cname in ("cudaMalloc", "cudaFree"):
-                        # Only absorb private cuDNN scratchpad alloc/free if paired with a cuDNN memset
-                        # or immediately adjacent to this cuDNN burst (never PyTorch tensor allocations)
+                        if not saw_cudnn_init:
+                            break
+                        preceded_by_capture = False
+                        seen_same_tid = 0
+                        k = j - 1
+                        while k >= 0 and seen_same_tid < 2:
+                            if rt_rows[k][2] == tid:
+                                seen_same_tid += 1
+                                if rt_rows[k][3].startswith("cudaStreamIsCapturing"):
+                                    preceded_by_capture = True
+                                    break
+                            k -= 1
+                        if preceded_by_capture:
+                            break
                         is_lib_internal[j] = True
                         j -= 1
                         continue
@@ -851,7 +880,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
         counts: Counter[str] = Counter()
         ordered: list[tuple[float, str]] = []
         workload_raw: list[tuple[int, str]] = []
-        for idx_r, (start_ns, _end_ns, raw_name, _corr_id) in enumerate(rt_rows):
+        for idx_r, (start_ns, _end_ns, _tid, raw_name, _corr_id) in enumerate(rt_rows):
             if is_lib_internal[idx_r]:
                 continue
             cname = canonicalize_cuda_api_name(raw_name)

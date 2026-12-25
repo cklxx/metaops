@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -318,6 +317,29 @@ def test_nccl_multiprocess_shm_collectives_and_batched_p2p(tmp_path: Path) -> No
         "        s1 = (ctypes.c_uint8 * 4)(5, 6, 7, 8)\n"
         "        assert lib.ncclSend(s1, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
         "        assert lib.ncclGroupEnd() == 0\n"
+        "    # 5. Back-to-back P2P messages across reused lower slots must preserve strict FIFO order\n"
+        "    if rank == 0:\n"
+        "        pad = (ctypes.c_uint8 * 4)(99, 99, 99, 99)\n"
+        "        assert lib.ncclSend(pad, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "    b_sync = (ctypes.c_int64 * 1)(0)\n"
+        "    assert lib.ncclAllReduce(b_sync, b_sync, ctypes.c_size_t(1), 4, 0, comm, None) == 0\n"
+        "    if rank == 1:\n"
+        "        m1 = (ctypes.c_uint8 * 4)(10, 11, 12, 13)\n"
+        "        assert lib.ncclSend(m1, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "    assert lib.ncclAllReduce(b_sync, b_sync, ctypes.c_size_t(1), 4, 0, comm, None) == 0\n"
+        "    if rank == 0:\n"
+        "        pad_out = (ctypes.c_uint8 * 4)(0, 0, 0, 0)\n"
+        "        assert lib.ncclRecv(pad_out, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "    assert lib.ncclAllReduce(b_sync, b_sync, ctypes.c_size_t(1), 4, 0, comm, None) == 0\n"
+        "    if rank == 1:\n"
+        "        m2 = (ctypes.c_uint8 * 4)(20, 21, 22, 23)\n"
+        "        assert lib.ncclSend(m2, ctypes.c_size_t(4), 1, 0, comm, None) == 0\n"
+        "    else:\n"
+        "        o1 = (ctypes.c_uint8 * 4)(0, 0, 0, 0)\n"
+        "        o2 = (ctypes.c_uint8 * 4)(0, 0, 0, 0)\n"
+        "        assert lib.ncclRecv(o1, ctypes.c_size_t(4), 1, 1, comm, None) == 0\n"
+        "        assert lib.ncclRecv(o2, ctypes.c_size_t(4), 1, 1, comm, None) == 0\n"
+        "        assert list(o1) == [10, 11, 12, 13] and list(o2) == [20, 21, 22, 23], (list(o1), list(o2))\n"
         "    assert lib.ncclCommDestroy(comm) == 0\n"
         "    q.put((rank, 'OK'))\n"
         "if __name__ == '__main__':\n"
@@ -424,3 +446,71 @@ def test_small_control_plane_mode_cpu_safety() -> None:
         x = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
         assert int(x.sum().item()) == 10
         assert torch.cumsum(x, dim=0).tolist() == [1, 3, 6, 10]
+
+
+def test_occupancy_cudnn_sdpa_workspace_and_nvidia_smi_shim(tmp_path: Path) -> None:
+    """Verify SM occupancy model, cuDNN SDPA workspace propagation, and virtual nvidia-smi shim."""
+    so = build_cuda_interposer(out_dir=tmp_path, force=True)
+    lib = ctypes.CDLL(str(so))
+
+    # 1. Hopper H20 SM occupancy for FlashInfer decode kernel (128 threads, 18 KiB dyn smem -> 8 blocks/SM)
+    nb = ctypes.c_int(0)
+    assert lib.cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        ctypes.byref(nb), ctypes.c_void_p(0x1234), 128, ctypes.c_size_t(18432)
+    ) == 0
+    assert nb.value == 8
+    # Larger block/smem reduces active blocks monotonically
+    nb_big = ctypes.c_int(0)
+    assert lib.cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        ctypes.byref(nb_big), ctypes.c_void_p(0x1234), 256, ctypes.c_size_t(120000)
+    ) == 0
+    assert 1 <= nb_big.value < nb.value
+
+    # 2. cuDNN v9 SDPA forward & backward execution-plan workspace propagation (attr 402)
+    # Forward: SDPA_FWD (41) -> 256 B; Backward (1x32x1024x128): B*Hq*S*D*4 + 256 = 16,777,472 B
+    # (PyTorch cudnn_frontend adds virtual dQ_accum + rowsum on top for exact 33,685,760 B total).
+    for is_bwd, expected_ws in [(False, 256), (True, 16777472)]:
+        q_desc = ctypes.c_void_p()
+        op_desc = ctypes.c_void_p()
+        og_desc = ctypes.c_void_p()
+        heur_desc = ctypes.c_void_p()
+        cfg_desc = ctypes.c_void_p()
+        plan_desc = ctypes.c_void_p()
+        assert lib.cudnnBackendCreateDescriptor(19, ctypes.byref(q_desc)) == 0
+        dims = (ctypes.c_int64 * 4)(1, 32, 1024, 128)
+        assert lib.cudnnBackendSetAttribute(q_desc, 902, 3, ctypes.c_int64(4), dims) == 0
+        assert lib.cudnnBackendCreateDescriptor(43 if is_bwd else 41, ctypes.byref(op_desc)) == 0
+        assert lib.cudnnBackendSetAttribute(
+            op_desc, 2851 if is_bwd else 2800, 15, ctypes.c_int64(1), ctypes.byref(q_desc)
+        ) == 0
+        assert lib.cudnnBackendCreateDescriptor(15, ctypes.byref(og_desc)) == 0
+        assert lib.cudnnBackendSetAttribute(og_desc, 801, 15, ctypes.c_int64(1), ctypes.byref(op_desc)) == 0
+        assert lib.cudnnBackendCreateDescriptor(4, ctypes.byref(heur_desc)) == 0
+        assert lib.cudnnBackendSetAttribute(heur_desc, 201, 15, ctypes.c_int64(1), ctypes.byref(og_desc)) == 0
+        cnt = ctypes.c_int64(0)
+        assert lib.cudnnBackendGetAttribute(
+            heur_desc, 202, 15, ctypes.c_int64(1), ctypes.byref(cnt), ctypes.byref(cfg_desc)
+        ) == 0
+        assert cnt.value == 1 and cfg_desc.value
+        assert lib.cudnnBackendCreateDescriptor(5, ctypes.byref(plan_desc)) == 0
+        assert lib.cudnnBackendSetAttribute(plan_desc, 401, 15, ctypes.c_int64(1), ctypes.byref(cfg_desc)) == 0
+        ws = ctypes.c_int64(-1)
+        assert lib.cudnnBackendGetAttribute(
+            plan_desc, 402, 3, ctypes.c_int64(1), ctypes.byref(cnt), ctypes.byref(ws)
+        ) == 0
+        assert ws.value == expected_ws
+        for d in (plan_desc, cfg_desc, heur_desc, og_desc, op_desc, q_desc):
+            lib.cudnnBackendDestroyDescriptor(d)
+
+    # 3. Virtual nvidia-smi shim succeeds under LD_PRELOAD=libmetaops_cuda.so
+    res = run_with_cuda_interposer(
+        ["nvidia-smi", "--query-gpu=memory.total,name", "--format=csv,noheader,nounits"],
+        lib_path=so,
+        gpu_profile="h20",
+        num_gpus=2,
+        control_plane_cpu=False,
+        capture_output=True,
+    )
+    assert res.returncode == 0, f"STDERR={res.stderr}"
+    lines = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
+    assert lines == ["97871, NVIDIA H20", "97871, NVIDIA H20"]

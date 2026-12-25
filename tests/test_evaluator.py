@@ -295,26 +295,35 @@ def test_parse_nsys_sqlite_filters_cudnn9_internals(tmp_path: Path) -> None:
         5: "cuLaunchKernelEx",
         6: "vectorized_elementwise_kernel",
         7: "cudnn_generated_fort_native_sdpa_sm90_flash_fprop_kernel0_0",
+        8: "cuLibraryLoadData",
+        9: "cudaStreamIsCapturing_v10000",
     }
     for sid, val in strings.items():
         conn.execute("INSERT INTO StringIds VALUES (?, ?)", (sid, val))
 
     gtid = 100 << 24
-    # PyTorch alloc + launch, then cuDNN v9 internal init + kernel, then PyTorch launch
+    # PyTorch alloc + launch, cuDNN v9 init + kernel, then PyTorch allocator cudaMalloc before cuDNN SDPA
     rt_rows = [
         (1000, 1050, 1, 10, gtid),  # PyTorch cudaMalloc (keep)
         (2000, 2050, 2, 11, gtid),  # PyTorch cudaLaunchKernel (keep)
         (3000, 3050, 3, 12, gtid),  # cuDNN internal cudaFree (strip)
         (3100, 3150, 1, 13, gtid),  # cuDNN internal cudaMalloc (strip)
         (3200, 3250, 4, 14, gtid),  # cuDNN internal cudaMemsetAsync 4B (strip)
+        (3250, 3270, 8, 17, gtid),  # cuLibraryLoadData (cuDNN init marker)
         (3300, 3350, 5, 15, gtid),  # cuDNN internal cuLaunchKernelEx (strip)
-        (4000, 4050, 2, 16, gtid),  # PyTorch cudaLaunchKernel (keep)
+        (500_000, 500_010, 9, 18, gtid),  # cudaStreamIsCapturing_v10000
+        (500_020, 500_030, 1, 19, gtid),  # PyTorch CUDACachingAllocator cudaMalloc (MUST keep)
+        (500_050, 500_060, 4, 20, gtid),  # cuDNN 4B scratch memset (strip)
+        (500_070, 500_080, 5, 21, gtid),  # cuDNN kernel launch (strip)
+        (600_000, 600_050, 2, 16, gtid),  # PyTorch cudaLaunchKernel (keep)
     ]
     conn.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, ?, ?)", rt_rows)
     conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (2010, 2040, 6, 6, 11, ?)", (gtid,))
     conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (3310, 3340, 7, 7, 15, ?)", (gtid,))
-    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (4010, 4040, 6, 6, 16, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (500075, 500090, 7, 7, 21, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (600010, 600040, 6, 6, 16, ?)", (gtid,))
     conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (14, 4, 0, ?)", (gtid,))
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (20, 4, 0, ?)", (gtid,))
     conn.commit()
     conn.close()
 
@@ -322,9 +331,10 @@ def test_parse_nsys_sqlite_filters_cudnn9_internals(tmp_path: Path) -> None:
     assert [e[1] for e in prof.ordered_events] == [
         "cudaMalloc",
         "cudaLaunchKernel",
+        "cudaMalloc",
         "cudaLaunchKernel",
     ]
-    assert prof.cudnn_ops == 1
+    assert prof.cudnn_ops == 2
 
 
 def test_segment_duration_exposes_compute_mismatch_hidden_by_long_io() -> None:

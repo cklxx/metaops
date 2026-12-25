@@ -99,6 +99,115 @@ SONAME_SHIM_TARGETS: tuple[str, ...] = (
     "libnvidia-ml.so.1",
 )
 
+_NVIDIA_SMI_SHIM_SOURCE = """#!/usr/bin/env python3
+\"\"\"Lightweight virtual nvidia-smi shim for Zero-GPU metaops execution.\"\"\"
+import os
+import sys
+
+PROFILES = {
+    "h20": ("NVIDIA H20", 97871, "9.0"),
+    "h100": ("NVIDIA H100 80GB HBM3", 81920, "9.0"),
+    "h200": ("NVIDIA H200 SXM 141GB", 144384, "9.0"),
+    "b200": ("NVIDIA B200 192GB", 196608, "10.0"),
+}
+
+prof = os.environ.get("METAOPS_CUDA_PROFILE", "h20").strip().lower()
+name, mem_mib, cc = PROFILES.get(prof, PROFILES["h20"])
+try:
+    num_gpus = max(1, int(os.environ.get("METAOPS_CUDA_NUM_GPUS", "8")))
+except ValueError:
+    num_gpus = 8
+
+args = sys.argv[1:]
+selected = list(range(num_gpus))
+query_fields = None
+fmt_opts = set()
+list_gpus = False
+
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-L", "--list-gpus"):
+        list_gpus = True
+    elif a.startswith("--query-gpu="):
+        query_fields = [x.strip() for x in a.split("=", 1)[1].split(",") if x.strip()]
+    elif a == "--query-gpu" and i + 1 < len(args):
+        i += 1
+        query_fields = [x.strip() for x in args[i].split(",") if x.strip()]
+    elif a.startswith("--format="):
+        fmt_opts = {x.strip().lower() for x in a.split("=", 1)[1].split(",")}
+    elif a == "--format" and i + 1 < len(args):
+        i += 1
+        fmt_opts = {x.strip().lower() for x in args[i].split(",")}
+    elif a.startswith("--id="):
+        raw_ids = a.split("=", 1)[1].split(",")
+        selected = [int(x) for x in raw_ids if x.strip().isdigit()]
+    elif a in ("-i", "--id") and i + 1 < len(args):
+        i += 1
+        selected = [int(x) for x in args[i].split(",") if x.strip().isdigit()]
+    i += 1
+
+if list_gpus:
+    for idx in selected:
+        print(f"GPU {idx}: {name} (UUID: GPU-00000000-0000-0000-0000-0000000000{idx:02x})")
+    sys.exit(0)
+
+if query_fields is not None:
+    nounits = "nounits" in fmt_opts
+    noheader = "noheader" in fmt_opts
+    if not noheader:
+        print(", ".join(query_fields))
+    for idx in selected:
+        vals = []
+        for f in query_fields:
+            if f == "memory.total":
+                vals.append(f"{mem_mib}" if nounits else f"{mem_mib} MiB")
+            elif f == "memory.free":
+                vals.append(f"{mem_mib}" if nounits else f"{mem_mib} MiB")
+            elif f == "memory.used":
+                vals.append("0" if nounits else "0 MiB")
+            elif f == "name":
+                vals.append(name)
+            elif f == "index":
+                vals.append(str(idx))
+            elif f == "uuid":
+                vals.append(f"GPU-00000000-0000-0000-0000-0000000000{idx:02x}")
+            elif f == "compute_cap":
+                vals.append(cc)
+            elif f == "pci.bus_id":
+                vals.append(f"00000000:{idx:02X}:00.0")
+            elif f == "driver_version":
+                vals.append("570.124.06")
+            elif f in ("utilization.gpu", "utilization.memory"):
+                vals.append("0" if nounits else "0 %")
+            elif f == "temperature.gpu":
+                vals.append("32")
+            elif f == "power.draw":
+                vals.append("70.00" if nounits else "70.00 W")
+            else:
+                vals.append("N/A")
+        print(", ".join(vals))
+    sys.exit(0)
+
+print(f"+-----------------------------------------------------------------------------------------+")
+print(f"| NVIDIA-SMI 570.124.06             Driver Version: 570.124.06     CUDA Version: 12.9     |")
+print(f"+-----------------------------------------------------------------------------------------+")
+for idx in selected:
+    print(f"| {idx:>3d}  {name:<26s}   0MiB / {mem_mib}MiB |   0%      Default |")
+print(f"+-----------------------------------------------------------------------------------------+")
+"""
+
+
+def ensure_nvidia_smi_shim(target_dir: Path) -> Path:
+    """Create/refresh a lightweight virtual `nvidia-smi` executable in `target_dir/bin`."""
+    bin_dir = target_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    smi_path = bin_dir / "nvidia-smi"
+    if not smi_path.is_file() or smi_path.read_text(encoding="utf-8") != _NVIDIA_SMI_SHIM_SOURCE:
+        smi_path.write_text(_NVIDIA_SMI_SHIM_SOURCE, encoding="utf-8")
+        smi_path.chmod(0o755)
+    return bin_dir
+
 
 def find_csrc_dir() -> Path:
     """Locate the directory containing `metaops_cuda.c`, `.h`, and `.map`."""
@@ -192,6 +301,7 @@ def build_cuda_interposer(
                 link_path.unlink()
             link_path.symlink_to(so_path.resolve())
 
+    ensure_nvidia_smi_shim(target_dir)
     return so_path
 
 
@@ -296,6 +406,10 @@ def cuda_interposer_env(
     env["METAOPS_CUDA_NUM_GPUS"] = str(num_gpus)
     env["METAOPS_CUDA_SMALL_BACK_LIMIT"] = str(small_back_limit)
     env["METAOPS_CUDA_RING_MIB"] = str(ring_mib)
+    smi_bin_dir = ensure_nvidia_smi_shim(so_path.parent)
+    existing_path = env.get("PATH", "").strip()
+    if str(smi_bin_dir) not in existing_path.split(os.pathsep):
+        env["PATH"] = f"{smi_bin_dir}{os.pathsep}{existing_path}" if existing_path else str(smi_bin_dir)
     # PyTorch short-circuits device_count() to 0 in Python if CUDA_VISIBLE_DEVICES="".
     if env.get("CUDA_VISIBLE_DEVICES") == "":
         env.pop("CUDA_VISIBLE_DEVICES", None)

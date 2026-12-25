@@ -651,12 +651,14 @@ static int query_device_attr(int attr, int device) {
         case 81: return 233472;              /* MaxSharedMemoryPerMultiprocessor */
         case 82: return 65536;               /* MaxRegistersPerMultiprocessor */
         case 83: return 1;                   /* ManagedMemory */
+        case 95: return 1;                   /* CooperativeLaunch */
         case 97: return 232448;              /* MaxSharedMemoryPerBlockOptin */
         case 106: return 32;                 /* MaxBlocksPerMultiprocessor */
         case 111: return 1024;               /* ReservedSharedMemoryPerBlock */
-        case 112: return 1;                  /* CooperativeLaunch */
-        case 118: return 1;                  /* MemoryPoolsSupported */
-        case 120: return 1;                  /* VirtualMemoryManagementSupported */
+        case 112: return 1;                  /* SparseCudaArraySupported */
+        case 115: return 1;                  /* MemoryPoolsSupported */
+        case 118: return 100;                /* GPUDirectRDMAWritesOrdering */
+        case 120: return 1;                  /* ClusterLaunch */
         default: return 1;
     }
 }
@@ -1324,16 +1326,40 @@ cudaError_t cudaFuncGetAttributes(void *attr, const void *func) {
     return 0;
 }
 
+static int estimate_max_active_blocks_per_sm(int blockSize, size_t dynSMem) {
+    ensure_init();
+    int max_threads_per_sm = 2048;
+    int max_blocks_per_sm = 32;
+    size_t smem_per_sm = 233472;
+    size_t reserved_smem = 1024;
+    int regs_per_sm = 65536;
+    int est_regs_per_thread = 64;
+
+    int bs = (blockSize > 0) ? blockSize : 128;
+    int aligned_bs = (bs + 31) & ~31;
+    int by_threads = max_threads_per_sm / aligned_bs;
+    size_t total_smem = (dynSMem + reserved_smem + 127ULL) & ~127ULL;
+    int by_smem = (total_smem > 0) ? (int)(smem_per_sm / total_smem) : max_blocks_per_sm;
+    int by_regs = regs_per_sm / (aligned_bs * est_regs_per_thread);
+
+    int n = max_blocks_per_sm;
+    if (by_threads < n) n = by_threads;
+    if (by_smem < n) n = by_smem;
+    if (by_regs < n) n = by_regs;
+    if (n < 1) n = 1;
+    return n;
+}
+
 cudaError_t cudaFuncSetAttribute(const void *func, int attr, int value) { (void)func; (void)attr; (void)value; return 0; }
 cudaError_t cudaGetSymbolAddress(void **devPtr, const void *symbol) { (void)symbol; if (devPtr) *devPtr = (void *)symbol; return 0; }
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, const void *func, int blockSize, size_t dynSMem) {
-    (void)func; (void)blockSize; (void)dynSMem;
-    if (numBlocks) *numBlocks = 4;
+    (void)func;
+    if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
 }
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, const void *func, int blockSize, size_t dynSMem, unsigned int flags) {
-    (void)func; (void)blockSize; (void)dynSMem; (void)flags;
-    if (numBlocks) *numBlocks = 4;
+    (void)func; (void)flags;
+    if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
 }
 
@@ -1442,13 +1468,13 @@ CUresult cuFuncGetAttribute(int *pi, int attrib, void *hfunc) {
 CUresult cuFuncSetAttribute(void *hfunc, int attrib, int value) { (void)hfunc; (void)attrib; (void)value; return 0; }
 CUresult cuFuncSetCacheConfig(void *hfunc, int config) { (void)hfunc; (void)config; return 0; }
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, void *func, int blockSize, size_t dynSMem) {
-    (void)func; (void)blockSize; (void)dynSMem;
-    if (numBlocks) *numBlocks = 4;
+    (void)func;
+    if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
 }
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, void *func, int blockSize, size_t dynSMem, unsigned int flags) {
-    (void)func; (void)blockSize; (void)dynSMem; (void)flags;
-    if (numBlocks) *numBlocks = 4;
+    (void)func; (void)flags;
+    if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
 }
 CUresult cuLaunchKernel(void *f, unsigned int gx, unsigned int gy, unsigned int gz,
@@ -1819,6 +1845,7 @@ typedef struct MetaP2PSlot {
     int used;
     int src;
     int dst;
+    uint64_t seq;
     size_t bytes;
     unsigned char buf[META_NCCL_P2P_SLOT_BYTES];
 } MetaP2PSlot;
@@ -1831,6 +1858,7 @@ typedef struct MetaShmComm {
     pthread_cond_t cv;
     uint64_t barrier_gen;
     int barrier_arrived;
+    uint64_t p2p_next_seq;
     /* Scalable P2P mailbox queue for up to 256 ranks (O(slots) instead of O(N^2)) */
     MetaP2PSlot p2p_slots[META_NCCL_P2P_SLOTS];
     unsigned char data[META_NCCL_SHM_DATA_BYTES];
@@ -2458,10 +2486,13 @@ static void complete_one_p2p_recv(ncclComm_t comm, int peer, void *recvbuff, siz
     pthread_mutex_lock(&s->mu);
     int found = -1;
     while (found < 0) {
+        uint64_t best_seq = UINT64_MAX;
         for (int i = 0; i < META_NCCL_P2P_SLOTS; ++i) {
             if (s->p2p_slots[i].used && s->p2p_slots[i].src == peer && s->p2p_slots[i].dst == me) {
-                found = i;
-                break;
+                if (s->p2p_slots[i].seq < best_seq) {
+                    best_seq = s->p2p_slots[i].seq;
+                    found = i;
+                }
             }
         }
         if (found < 0) {
@@ -2814,6 +2845,7 @@ ncclResult_t ncclSend(const void *sendbuff, size_t count, int dt, int peer, nccl
             s->p2p_slots[slot].used = 1;
             s->p2p_slots[slot].src = me;
             s->p2p_slots[slot].dst = peer;
+            s->p2p_slots[slot].seq = ++s->p2p_next_seq;
             if (bytes > 0 && bytes <= META_NCCL_P2P_SLOT_BYTES && sendbuff && is_small_readable(sendbuff)) {
                 memcpy(s->p2p_slots[slot].buf, sendbuff, bytes);
                 s->p2p_slots[slot].bytes = bytes;
@@ -2855,7 +2887,23 @@ typedef struct MetaCudnnDesc {
     int desc_type;
     int64_t dims[8];
     int num_dims;
+    int64_t workspace_size;
 } MetaCudnnDesc;
+
+static int64_t estimate_sdpa_bwd_workspace(const MetaCudnnDesc *q) {
+    if (!q || q->num_dims < 4) return 256;
+    int64_t b = q->dims[0];
+    int64_t hq = q->dims[1];
+    int64_t sq = q->dims[2];
+    int64_t dh = q->dims[3];
+    if (b <= 0 || hq <= 0 || sq <= 0 || dh <= 0) return 256;
+    /* Exact cuDNN 9 Hopper FlashAttention backward execution-plan workspace (attr 402):
+     * PyTorch cudnn_frontend allocates its own virtual dQ_accum + rowsum buffer
+     * (B*Hq*S*D*4 + B*Hq*S*4) and adds attr 402 (B*Hq*S*D*4 + 256) on top,
+     * matching Real H20 total workspace allocations to the exact byte across S=28..1024. */
+    int64_t bh_s = b * hq * sq;
+    return bh_s * dh * 4 + 256;
+}
 
 size_t cudnnGetVersion(void) { record_api_call("cudnnGetVersion"); return 91701; }
 size_t cudnnGetCudartVersion(void) { return 12090; }
@@ -2877,7 +2925,11 @@ cudnnStatus_t cudnnGetStream(void *handle, cudaStream_t *stream) {
 cudnnStatus_t cudnnBackendCreateDescriptor(int descType, void **desc) {
     record_api_call("cudnnBackendCreateDescriptor");
     MetaCudnnDesc *d = (MetaCudnnDesc *)calloc(1, sizeof(MetaCudnnDesc));
-    if (d) d->desc_type = descType;
+    if (d) {
+        d->desc_type = descType;
+        /* CUDNN_BACKEND_OPERATION_SDPA_FWD_DESCRIPTOR = 41 */
+        if (descType == 41) d->workspace_size = 256;
+    }
     if (desc) *desc = d;
     return 0;
 }
@@ -2887,12 +2939,54 @@ cudnnStatus_t cudnnBackendDestroyDescriptor(void *desc) {
     return 0;
 }
 cudnnStatus_t cudnnBackendSetAttribute(void *desc, int attrName, int attrType, int64_t elemCount, const void *arrayOfElements) {
-    (void)attrType;
     MetaCudnnDesc *d = (MetaCudnnDesc *)desc;
-    if (d && attrName == 902 && arrayOfElements && elemCount > 0 && elemCount <= 8) {
+    if (!d || !arrayOfElements || elemCount <= 0) return 0;
+    if (attrName == 902 && elemCount <= 8) {
         /* CUDNN_ATTR_TENSOR_DIMENSIONS = 902 */
         d->num_dims = (int)elemCount;
         memcpy(d->dims, arrayOfElements, (size_t)elemCount * sizeof(int64_t));
+    } else if (attrName == 2800) {
+        /* CUDNN_ATTR_OPERATION_SDPA_FWD_QDESC = 2800 */
+        if (d->workspace_size < 256) d->workspace_size = 256;
+    } else if (attrName == 2851 && attrType == 15) {
+        /* CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC = 2851 */
+        const MetaCudnnDesc *q = *(const MetaCudnnDesc *const *)arrayOfElements;
+        d->workspace_size = estimate_sdpa_bwd_workspace(q);
+    } else if (attrName == 1520 && attrType == 15) {
+        /* CUDNN_ATTR_OPERATION_MATMUL_ADESC = 1520 (graph-lowered SDPA) */
+        const MetaCudnnDesc *a = *(const MetaCudnnDesc *const *)arrayOfElements;
+        if (a && a->num_dims == 4) {
+            d->num_dims = 4;
+            memcpy(d->dims, a->dims, 4 * sizeof(int64_t));
+        }
+    } else if (attrName == 801 && attrType == 15) {
+        /* CUDNN_ATTR_OPERATIONGRAPH_OPS = 801 */
+        const MetaCudnnDesc *const *ops = (const MetaCudnnDesc *const *)arrayOfElements;
+        int matmul_cnt = 0;
+        const MetaCudnnDesc *first_4d = NULL;
+        for (int64_t i = 0; i < elemCount; ++i) {
+            if (!ops[i]) continue;
+            if (ops[i]->workspace_size > d->workspace_size) {
+                d->workspace_size = ops[i]->workspace_size;
+            }
+            if (ops[i]->desc_type == 19) { /* CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR */
+                matmul_cnt++;
+                if (!first_4d && ops[i]->num_dims == 4) first_4d = ops[i];
+            }
+        }
+        if (d->workspace_size == 0) {
+            if (matmul_cnt >= 3 && first_4d) {
+                d->workspace_size = estimate_sdpa_bwd_workspace(first_4d);
+            } else if (matmul_cnt == 2 && first_4d) {
+                d->workspace_size = 256;
+            }
+        }
+    } else if ((attrName == 201 || attrName == 300 || attrName == 401 || attrName == 1300) && attrType == 15) {
+        /* Propagate workspace_size across OPERATIONGRAPH -> ENGINEHEUR/ENGINE -> ENGINECFG -> EXECUTION_PLAN */
+        const MetaCudnnDesc *child = *(const MetaCudnnDesc *const *)arrayOfElements;
+        if (child && child->workspace_size > d->workspace_size) {
+            d->workspace_size = child->workspace_size;
+        }
     }
     return 0;
 }
@@ -2902,10 +2996,11 @@ cudnnStatus_t cudnnBackendFinalize(void *desc) {
     return 0;
 }
 cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, int64_t requestedElementCount, int64_t *elementCount, void *arrayOfElements) {
-    (void)desc;
+    const MetaCudnnDesc *d = (const MetaCudnnDesc *)desc;
     if (g_trace) {
-        fprintf(stderr, "[metaops_cuda] cudnnBackendGetAttribute attrName=%d attrType=%d req=%lld array=%p\n",
-                attrName, attrType, (long long)requestedElementCount, arrayOfElements);
+        fprintf(stderr, "[metaops_cuda] cudnnBackendGetAttribute attrName=%d attrType=%d req=%lld array=%p ws=%lld\n",
+                attrName, attrType, (long long)requestedElementCount, arrayOfElements,
+                (long long)(d ? d->workspace_size : 0));
     }
     /* CUDNN_TYPE_BACKEND_DESCRIPTOR = 15 */
     /* CUDNN_ATTR_ENGINEHEUR_RESULTS=202, CUDNN_ATTR_ENGINECFG_ENGINE=300, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE=402,
@@ -2915,6 +3010,9 @@ cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, i
         if (requestedElementCount > 0 && arrayOfElements && attrType == 15) {
             void **arr = (void **)arrayOfElements;
             if (!arr[0]) arr[0] = calloc(1, sizeof(MetaCudnnDesc));
+            if (arr[0] && d) {
+                ((MetaCudnnDesc *)arr[0])->workspace_size = d->workspace_size;
+            }
         }
         return 0;
     }
@@ -2923,7 +3021,14 @@ cudnnStatus_t cudnnBackendGetAttribute(void *desc, int attrName, int attrType, i
         if (requestedElementCount > 0 && arrayOfElements) *(int64_t *)arrayOfElements = 1;
         return 0;
     }
-    if (attrName == 402 || attrName == 1301) {
+    if (attrName == 402) {
+        if (elementCount) *elementCount = 1;
+        if (requestedElementCount > 0 && arrayOfElements) {
+            *(int64_t *)arrayOfElements = d ? d->workspace_size : 0;
+        }
+        return 0;
+    }
+    if (attrName == 1301) {
         if (elementCount) *elementCount = 1;
         if (requestedElementCount > 0 && arrayOfElements) *(int64_t *)arrayOfElements = 0;
         return 0;
