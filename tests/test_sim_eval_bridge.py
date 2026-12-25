@@ -74,10 +74,25 @@ def test_build_real_and_zero_gpu_commands_isolate_ld_preload(tmp_path: Path) -> 
 
 
 def test_write_sim_evaluator_request_schema(tmp_path: Path) -> None:
-    req = write_sim_evaluator_request(tmp_path, runs=2)
+    req = write_sim_evaluator_request(tmp_path, runs=2, repomix_line_count=128)
     data = json.loads(req.read_text(encoding="utf-8"))
     assert data["nsys_mode"] == "canonical_cuda"
     assert data["nsys_thread_name"] == "cuda_runtime"
     assert len(data["result"]["ground_truth"]) == 2
     assert len(data["result"]["simulated"]) == 2
+    assert data["result"]["ground_truth"][0]["code_diff"] == {
+        "code_diff": "",
+        "repomix_line_count": 128,
+    }
     assert sum(data["spec"]["weights"]) == pytest.approx(1.0)
+
+    req_no_cd = write_sim_evaluator_request(
+        tmp_path / "no_cd",
+        runs=2,
+        metric_ids=("callwatch_stack_distance", "nsys_structure_distance"),
+        include_code_diff=False,
+    )
+    assert req_no_cd.is_file()
+    data2 = json.loads(req_no_cd.read_text(encoding="utf-8"))
+    assert "no_code_diff" in data2["result"]["ground_truth"][0]
+    assert data2["result"]["ground_truth"][0]["no_code_diff"] is None

@@ -54,6 +54,7 @@ class SimEvalCaptureConfig:
     control_plane_cpu: bool = True
     paced: bool = False
     export_sqlite: bool = True
+    repomix_line_count: int | None = None
     allow_metaops_frames: bool = False
     extra_env: Mapping[str, str] = field(default_factory=dict)
 
@@ -216,16 +217,54 @@ def build_zero_gpu_capture_cmd(
     return argv, outer_env
 
 
+def _count_python_source_lines(dirs: Sequence[Path]) -> int:
+    """Count total source lines of `.py` files under `dirs` as a consistent scope baseline."""
+    total = 0
+    seen: set[Path] = set()
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for py_file in sorted(d.rglob("*.py")):
+            resolved = py_file.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                total += len(resolved.read_text(encoding="utf-8").splitlines())
+            except OSError:
+                continue
+    return total
+
+
 def write_sim_evaluator_request(
     bundle_dir: str | Path,
     *,
     runs: int,
     nsys_ext: str = ".nsys-rep",
     metric_ids: tuple[str, ...] = DEFAULT_SIM_EVAL_METRICS,
+    repomix_line_count: int = 0,
+    include_code_diff: bool = True,
 ) -> Path:
     """Write a `sim_evaluator` `request.json` referencing `gt_0..N-1` and `sim_0..N-1`."""
     root = Path(bundle_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    use_code_diff = include_code_diff or ("executed_code_line_difference" in metric_ids)
     weights = [1.0 / len(metric_ids) for _ in metric_ids]
+
+    def _entry(prefix: str, idx: int) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "callwatch": {"relative_file_path": f"{prefix}_{idx}_cw.json"},
+            "nsys": {"relative_file_path": f"{prefix}_{idx}{nsys_ext}"},
+        }
+        if use_code_diff:
+            item["code_diff"] = {
+                "code_diff": "",
+                "repomix_line_count": repomix_line_count,
+            }
+        else:
+            item["no_code_diff"] = None
+        return item
+
     payload: dict[str, Any] = {
         "extra_data_root_dir": ".",
         "nsys_mode": "canonical_cuda",
@@ -235,22 +274,8 @@ def write_sim_evaluator_request(
             "weights": weights,
         },
         "result": {
-            "ground_truth": [
-                {
-                    "callwatch": {"relative_file_path": f"gt_{i}_cw.json"},
-                    "nsys": {"relative_file_path": f"gt_{i}{nsys_ext}"},
-                    "code_diff": "",
-                }
-                for i in range(runs)
-            ],
-            "simulated": [
-                {
-                    "callwatch": {"relative_file_path": f"sim_{i}_cw.json"},
-                    "nsys": {"relative_file_path": f"sim_{i}{nsys_ext}"},
-                    "code_diff": "",
-                }
-                for i in range(runs)
-            ],
+            "ground_truth": [_entry("gt", i) for i in range(runs)],
+            "simulated": [_entry("sim", i) for i in range(runs)],
         },
     }
     req_path = root / "request.json"
@@ -286,7 +311,17 @@ def capture_sim_eval_bundle(cfg: SimEvalCaptureConfig) -> Path:
             _export_nsys_sqlite(cfg.nsys_bin, out_dir / f"sim_{idx}.nsys-rep")
 
     nsys_ext = ".sqlite" if cfg.export_sqlite else ".nsys-rep"
-    write_sim_evaluator_request(out_dir, runs=cfg.runs, nsys_ext=nsys_ext)
+    line_count = (
+        cfg.repomix_line_count
+        if cfg.repomix_line_count is not None
+        else _count_python_source_lines(cfg.resolved_allowed_dirs())
+    )
+    write_sim_evaluator_request(
+        out_dir,
+        runs=cfg.runs,
+        nsys_ext=nsys_ext,
+        repomix_line_count=line_count,
+    )
     return out_dir
 
 
