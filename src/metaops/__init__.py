@@ -89,6 +89,16 @@ from .kernels import (
     register_builtin_triton_meta_kernels,
 )
 from .runtime import MetaOperatorRuntime, MetaOpsRuntime, install_meta_compute_hooks
+from .sim_eval_bridge import (
+    DEFAULT_SIM_EVAL_METRICS,
+    SimEvalCaptureConfig,
+    build_real_gpu_capture_cmd,
+    build_zero_gpu_capture_cmd,
+    capture_sim_eval_bundle,
+    evaluate_bundle_with_sim_evaluator,
+    validate_allowed_dirs,
+    write_sim_evaluator_request,
+)
 
 __version__ = "0.2.0"
 
@@ -99,6 +109,7 @@ __all__ = [
     "ClockMode",
     "CudaInterposerStats",
     "CudaToCpuFunctionMode",
+    "DEFAULT_SIM_EVAL_METRICS",
     "FakeScalarDispatchMode",
     "HARDWARE_PROFILES",
     "HardwareProfile",
@@ -121,14 +132,19 @@ __all__ = [
     "OpCost",
     "OpEvent",
     "RooflineEstimator",
+    "SimEvalCaptureConfig",
     "SimulationClock",
     "__version__",
     "build_cuda_interposer",
+    "build_real_gpu_capture_cmd",
     "build_simulation_clock",
+    "build_zero_gpu_capture_cmd",
+    "capture_sim_eval_bundle",
     "compute_aten_op_cost",
     "cuda_interposer_env",
     "de_fake_tree",
     "dtype_name",
+    "evaluate_bundle_with_sim_evaluator",
     "get_active_clock",
     "get_config",
     "get_cuda_interposer_stats",
@@ -180,4 +196,6 @@ __all__ = [
     "suppress_aten_cost",
     "tensor_nbytes",
     "update_config",
+    "validate_allowed_dirs",
+    "write_sim_evaluator_request",
 ]

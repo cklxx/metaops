@@ -239,9 +239,17 @@ metaops validate --gpu h20 --calibration src/metaops/profiles/h20_calibrated.jso
 
 ---
 
-## 5. 接入 `ckpt-meta-sim` 与开发测试
+## 5. 接入 `sim_evaluator` 与开发测试
 
-`ckpt-meta-sim` 直接以 `metaops` 作为底层 Meta 算子与 GPU 仿真引擎（通过 `pyproject.toml` 依赖或同级 `../metaops` / `METAOPS_HOME` 自动发现）。
+- AI Agent 采集、评估与自动 Perfetto 截图指南见 [AGENTS.md](AGENTS.md)。
+- 一键完成 $N \ge 2$ 组 Real GPU vs Zero-GPU 采集并联动 [`cklxx/sim_evaluator`](https://github.com/cklxx/sim_evaluator) 输出 Markdown 报告与 Perfetto 双轨 Trace：
+
+```bash
+python -m metaops.sim_eval_bridge /path/to/user_app/workload.py \
+  -o ./eval_bundle --runs 2 --gpu-id 0 --gpu-profile h20
+```
+
+开发测试：
 
 ```bash
 pip install -e ".[dev]"
