@@ -1,0 +1,57 @@
+{
+  "checks": [
+    {
+      "request": "request 0 steps=4",
+      "role": "main",
+      "dual": 33,
+      "final": 33,
+      "equal": true,
+      "driver_equal": true
+    },
+    {
+      "request": "request 0 steps=4",
+      "role": "execute",
+      "dual": 603354,
+      "final": 603354,
+      "equal": true,
+      "driver_equal": true
+    },
+    {
+      "request": "request 1 steps=4",
+      "role": "main",
+      "dual": 33,
+      "final": 33,
+      "equal": true,
+      "driver_equal": true
+    },
+    {
+      "request": "request 1 steps=4",
+      "role": "execute",
+      "dual": 603354,
+      "final": 603354,
+      "equal": true,
+      "driver_equal": true
+    },
+    {
+      "request": "request 2 steps=4",
+      "role": "main",
+      "dual": 33,
+      "final": 33,
+      "equal": true,
+      "driver_equal": true
+    },
+    {
+      "request": "request 2 steps=4",
+      "role": "execute",
+      "dual": 603354,
+      "final": 603354,
+      "equal": true,
+      "driver_equal": true
+    }
+  ],
+  "ranges": 2840256,
+  "exits": 2840256,
+  "errors": [],
+  "no_independent_jsonl": true,
+  "passed": true
+}

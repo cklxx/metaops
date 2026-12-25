@@ -28,10 +28,10 @@ import math
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
-
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # 1. Exact lixinqi/callwatch Stack Extraction & Set Similarity
@@ -616,7 +616,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
       1. Real GPU `nsys profile -t cuda,nvtx,cublas,cudnn` (reads `CUPTI_ACTIVITY_KIND_RUNTIME`,
          stripping closed-source NVIDIA library internals inside `cublas`/`nccl`/`cudnn`).
       2. Zero-GPU `nsys profile -t nvtx` with `libmetaops_cuda.so` (`METAOPS_CUDA_NVTX=1`),
-         reading the `"metaops_cuda"` NVTX events directly into the identical canonical schema.
+         reading unified Runtime/library NVTX ranges (and legacy `metaops_cuda` captures).
     """
     conn = sqlite3.connect(str(sqlite_path))
     try:
@@ -630,11 +630,23 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
         # Fallback path: Zero-GPU `nsys profile -t nvtx` (`libmetaops_cuda.so` NVTX instrumentation)
         if cupti_rt_count == 0 and "NVTX_EVENTS" in tables:
             prof.source = "nsys_nvtx_zero_gpu"
+            nv_columns = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
+            # Restrict process selection as well as event selection to API domains.
+            domain_clause = ""
+            if "domainId" in nv_columns:
+                unified = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT domainId FROM NVTX_EVENTS WHERE eventType=75 "
+                    "AND text IN ('metaops.runtime', 'metaops.library')"
+                )]
+                if unified:
+                    domain_clause = " AND n.domainId IN (" + ",".join(str(int(d)) for d in unified) + ")"
+                    if "category" in nv_columns:
+                        domain_clause += " AND n.category = 1"
             nv_pid_rows = conn.execute(
-                """
-                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-                FROM NVTX_EVENTS
-                WHERE eventType = 59
+                f"""
+                SELECT (n.globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
+                FROM NVTX_EVENTS n
+                WHERE n.eventType IN (59,60){domain_clause}
                 GROUP BY pid
                 ORDER BY cnt DESC
                 """
@@ -648,22 +660,22 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             has_sids = "StringIds" in tables
             if has_sids:
                 nv_rows = conn.execute(
-                    """
+                    f"""
                     SELECT n.start, COALESCE(n.text, s.value) AS label
                     FROM NVTX_EVENTS n
                     LEFT JOIN StringIds s ON n.textId = s.id
-                    WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType = 59
+                    WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType IN (59,60){domain_clause}
                     ORDER BY n.start ASC
                     """,
                     (target_pid,),
                 ).fetchall()
             else:
                 nv_rows = conn.execute(
-                    """
-                    SELECT start, text AS label
-                    FROM NVTX_EVENTS
-                    WHERE ((globalTid >> 24) & 16777215) = ? AND eventType = 59
-                    ORDER BY start ASC
+                    f"""
+                    SELECT n.start, n.text AS label
+                    FROM NVTX_EVENTS n
+                    WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType IN (59,60){domain_clause}
+                    ORDER BY n.start ASC
                     """,
                     (target_pid,),
                 ).fetchall()

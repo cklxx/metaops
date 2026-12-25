@@ -341,3 +341,28 @@ def test_segment_duration_exposes_compute_mismatch_hidden_by_long_io() -> None:
     assert res["wall_span_score"] > 97.0
     assert res["segment_duration_score"] < 45.0
     assert res["active_segments"] == 8
+
+
+def test_unified_nvtx_excludes_driver_exit_and_framework_ranges(tmp_path: Path) -> None:
+    db = tmp_path / "unified.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, eventType INTEGER, text TEXT, textId INTEGER, globalTid INTEGER, domainId INTEGER)")
+        gtid = (42 << 24) | 43
+        rows = [
+            (0, None, 75, "metaops.runtime", None, gtid, 2),
+            (0, None, 75, "metaops.driver", None, gtid, 1),
+            (0, None, 75, "metaops.library", None, gtid, 3),
+            (1, 90, 59, "transformer", None, gtid, 0),
+            (2, 20, 59, "cudaLaunchKernel", None, gtid, 2),
+            (3, 19, 59, "cuLaunchKernel", None, gtid, 1),
+            (18, None, 34, "exit/2", None, gtid, 1),
+            (19, None, 34, "exit/1", None, gtid, 2),
+            (30, 50, 60, "cublasLtMatmul", None, gtid, 3),
+            (49, None, 34, "exit/3", None, gtid, 3),
+        ]
+        # A busy unrelated process must not displace the Mock API process.
+        rows += [(100+i, 200+i, 59, "transformer", None, (7 << 24) | 7, 0) for i in range(20)]
+        conn.executemany("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?,?,?,?)", rows)
+    result = parse_nsys_sqlite(db)
+    assert result.api_counts == {"cudaLaunchKernel": 1, "cublasLtMatmul": 1}
+    assert [n for _, n in result.ordered_events] == ["cudaLaunchKernel"]

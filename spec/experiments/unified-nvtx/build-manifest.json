@@ -1,0 +1,15 @@
+{
+  "cuda_version": 13000,
+  "property_size": 1008,
+  "sources": {
+    "metaops_nvtx.c": "2f107d3f571d3a896b0ff861af35b1a3741cbc5f0aa29a8287a0fc55fa2dab5b",
+    "metaops_cuda.c": "8465be1ab0d6b34f5ab3b6efbe8f9e27a59f7a11299dda2d9710d5f104166cac",
+    "metaops_control_kernels.h": "c7178f3292efc4a9a969547d4c238bee56402a000a113b3593ede26c3a539324",
+    "metaops_cuda_properties.c": "4aca3eef2e4d003c593c93fc333999711f82dc40fc18e727d872134b8a87d47a",
+    "metaops_nvtx.h": "e2ef2215d06ae826a289e537e1ffc2606ad4c66180aa092b2cc463f5c370b884",
+    "metaops_cuda.map": "285a1a5fbad6cc68bc6681f196b4c5c3f3ee72e3917cdb39b509633080d1fc7c",
+    "metaops_api_trace.h": "206a02f278757786c0712f5a13e80504bd883d392ce430addc211e9b38dd8b71",
+    "metaops_cuda.h": "f1d1ae22c4eff8d04f5fee9c17e198d4308abb90864efa3365bae6d0a66d3ca4"
+  },
+  "binary_sha256": "79ed2a2b46d5d4638ea60c818cd51e56910c6711ac1ec46f7e5ad3bbcf8735af"
+}

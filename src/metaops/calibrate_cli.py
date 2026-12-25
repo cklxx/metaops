@@ -468,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--out-dir", default=None, help="Output directory for libmetaops_cuda.so")
     p_build.add_argument("--force", action="store_true", help="Force rebuild even if up to date")
     p_build.add_argument("--cc", default=None, help="C compiler binary (default: gcc/cc)")
+    p_build.add_argument("--cuda-include-dir", default=None, help="CUDA 12/13 headers for the target Runtime ABI")
+    p_build.add_argument("--nvtx-include-dir", default=None, help="Directory containing nvtx3/nvToolsExt.h")
     p_build.add_argument(
         "--soname-shims",
         action="store_true",
@@ -524,6 +526,8 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             cc=args.cc,
             build_soname_shims=args.soname_shims,
+            cuda_include_dir=args.cuda_include_dir,
+            nvtx_include_dir=args.nvtx_include_dir,
         )
         print(str(so_path))
         return 0
