@@ -28,10 +28,10 @@ import math
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
-
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # 1. Exact lixinqi/callwatch Stack Extraction & Set Similarity
@@ -616,7 +616,7 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
       1. Real GPU `nsys profile -t cuda,nvtx,cublas,cudnn` (reads `CUPTI_ACTIVITY_KIND_RUNTIME`,
          stripping closed-source NVIDIA library internals inside `cublas`/`nccl`/`cudnn`).
       2. Zero-GPU `nsys profile -t nvtx` with `libmetaops_cuda.so` (`METAOPS_CUDA_NVTX=1`),
-         reading the `"metaops_cuda"` NVTX events directly into the identical canonical schema.
+         reading unified Runtime, Driver and library NVTX ranges (and legacy `metaops_cuda` captures).
     """
     conn = sqlite3.connect(str(sqlite_path))
     try:
@@ -630,11 +630,27 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
         # Fallback path: Zero-GPU `nsys profile -t nvtx` (`libmetaops_cuda.so` NVTX instrumentation)
         if cupti_rt_count == 0 and "NVTX_EVENTS" in tables:
             prof.source = "nsys_nvtx_zero_gpu"
+            nv_columns = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
+            # Restrict process selection as well as event selection to API domains.
+            domain_clause = ""
+            domains = {}
+            if "domainId" in nv_columns:
+                domains = {
+                    int(d): name
+                    for d, name in conn.execute(
+                        "SELECT DISTINCT domainId, text FROM NVTX_EVENTS WHERE eventType=75 "
+                        "AND text IN ('metaops.runtime', 'metaops.driver', 'metaops.library')"
+                    )
+                }
+                if domains:
+                    domain_clause = " AND n.domainId IN (" + ",".join(map(str, domains)) + ")"
+                    if "category" in nv_columns:
+                        domain_clause += " AND n.category = 1"
             nv_pid_rows = conn.execute(
-                """
-                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-                FROM NVTX_EVENTS
-                WHERE eventType = 59
+                f"""
+                SELECT (n.globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
+                FROM NVTX_EVENTS n
+                WHERE n.eventType IN (59,60){domain_clause}
                 GROUP BY pid
                 ORDER BY cnt DESC
                 """
@@ -645,43 +661,45 @@ def parse_nsys_sqlite(sqlite_path: str | Path, *, rank_index: int = 0) -> CudaTr
             target_pid = active_pids[min(rank_index, len(active_pids) - 1)] if active_pids else None
             if target_pid is None:
                 return prof
-            has_sids = "StringIds" in tables
-            if has_sids:
-                nv_rows = conn.execute(
-                    """
-                    SELECT n.start, COALESCE(n.text, s.value) AS label
-                    FROM NVTX_EVENTS n
-                    LEFT JOIN StringIds s ON n.textId = s.id
-                    WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType = 59
-                    ORDER BY n.start ASC
-                    """,
-                    (target_pid,),
-                ).fetchall()
-            else:
-                nv_rows = conn.execute(
-                    """
-                    SELECT start, text AS label
-                    FROM NVTX_EVENTS
-                    WHERE ((globalTid >> 24) & 16777215) = ? AND eventType = 59
-                    ORDER BY start ASC
-                    """,
-                    (target_pid,),
-                ).fetchall()
-            t0_ns = nv_rows[0][0] if nv_rows else 0
+            has_sids = "StringIds" in tables and "textId" in nv_columns
+            label = "COALESCE(n.text, s.value)" if has_sids else "n.text"
+            join = "LEFT JOIN StringIds s ON n.textId = s.id" if has_sids else ""
+            domain = "n.domainId" if domain_clause else "NULL"
+            nv_rows = conn.execute(
+                f"""
+                SELECT n.start, {label}, {domain}
+                FROM NVTX_EVENTS n {join}
+                WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.eventType IN (59,60){domain_clause}
+                ORDER BY n.start ASC
+                """,
+                (target_pid,),
+            )
+            t0_ns = None
+            raw_counts: Counter[str] = Counter()
             counts: Counter[str] = Counter()
             ordered: list[tuple[float, str]] = []
             workload: list[tuple[float, str]] = []
-            for start_ns, raw_lbl in nv_rows:
-                if not raw_lbl or str(raw_lbl) == "metaops_cuda":
+            for start_ns, raw_lbl, domain_id in nv_rows:
+                if t0_ns is None:
+                    t0_ns = start_ns
+                if not raw_lbl or raw_lbl == "metaops_cuda":
                     continue
-                cname = canonicalize_cuda_api_name(str(raw_lbl))
+                # Preserve the public entry names. Legacy normalization would
+                # otherwise fold cuLaunchKernel into its Runtime counterpart.
+                if domains:
+                    raw_counts[raw_lbl] += 1
+                cname = (
+                    raw_lbl
+                    if domains.get(domain_id) == "metaops.driver"
+                    else canonicalize_cuda_api_name(raw_lbl)
+                )
                 counts[cname] += 1
                 rel_us = (start_ns - t0_ns) / 1000.0
                 if cname in CANONICAL_RUNTIME_APIS:
                     ordered.append((rel_us, cname))
                 if cname in WORKLOAD_SEQ_APIS:
                     workload.append((rel_us, cname))
-            prof.api_counts = dict(counts)
+            prof.api_counts = dict(raw_counts if domain_clause else counts)
             prof.ordered_events = ordered
             prof.workload_events = workload
             prof.total_kernels = counts.get("cudaLaunchKernel", 0) + counts.get("cublasLtMatmul", 0)

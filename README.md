@@ -98,6 +98,20 @@ from metaops import get_cuda_interposer_stats
 print(get_cuda_interposer_stats().to_dict())
 ```
 
+构建时会在指定的 CUDA 目录和系统标准路径查找 NVTX3 头文件。安装在其他位置时，可用
+`--nvtx-include-dir` 指定目录。只给工作进程设置 `LD_PRELOAD`。
+
+```bash
+metaops build-cuda-shim --out-dir ./build --nvtx-include-dir /path/to/nvtx/include
+nsys profile -t nvtx env METAOPS_CUDA_NVTX=1 LD_PRELOAD="$PWD/build/libmetaops_cuda.so" \
+    python your_cuda_workload.py
+```
+
+启用 NVTX 后，metaops 默认记录所有已接入的 Runtime、Driver 和库调用，包括高频查询和失败调用。
+每次调用都记录原始名称、线程内序号、主机端耗时和返回值。设置 `METAOPS_CUDA_NVTX_FULL=0`
+可省略返回值标记，保留全部调用区间。
+详见 [NVTX 事件格式](spec/nvtx-api-trace.md) 和 [CUDA 12/13 兼容范围](spec/transparent-cuda-compat.md)。
+
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
 ```python
