@@ -2133,22 +2133,23 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoGetHeuristic,
     (void *lightHandle, void *opDesc, void *Adesc, void *Bdesc,
                                               void *Cdesc, void *Ddesc, void *pref, int requestedAlgoCount,
                                               void *heuristicResultsArray, int *returnAlgoCount), (lightHandle, opDesc, Adesc, Bdesc, Cdesc, Ddesc, pref, requestedAlgoCount, heuristicResultsArray, returnAlgoCount)) {
-    if (heuristicResultsArray && requestedAlgoCount > 0) {
-        /* CUDA 12/13 cublasLtMatmulHeuristicResult_t, state = success. */
-        memset(heuristicResultsArray, 0, 96);
-        WorkspaceGemm g;
-        if (lightHandle && lt_geometry(opDesc, Adesc, Bdesc, Cdesc, Ddesc, &g)) {
-            const MetaLtPreference *p = pref;
-            size_t budget = p ? p->max_workspace : 0;
-            MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
-            record.plan = plan_workspace(g.m, g.n, g.k, 1, gemm_element_bytes(g.type),
-                                         accumulator_bytes(g.compute), budget, p ? p->reductions : 0);
-            size_t bytes = lt_workspace_bytes(record.plan, &g, budget);
-            memcpy(heuristicResultsArray, &record, sizeof(record));
-            memcpy((char *)heuristicResultsArray + 64, &bytes, sizeof(bytes));
-        }
-    }
-    if (returnAlgoCount) *returnAlgoCount = (requestedAlgoCount > 0 ? 1 : 0);
+    if (returnAlgoCount) *returnAlgoCount = 0;
+    if (requestedAlgoCount <= 0 || !heuristicResultsArray || !returnAlgoCount) return 7;
+    /* CUDA 12/13 cublasLtMatmulHeuristicResult_t. Do not report a successful
+     * candidate when geometry or virtual resources prevent constructing one. */
+    memset(heuristicResultsArray, 0, 96);
+    WorkspaceGemm g;
+    if (!lightHandle || !lt_geometry(opDesc, Adesc, Bdesc, Cdesc, Ddesc, &g)) return 15;
+    const MetaLtPreference *p = pref;
+    size_t budget = p ? p->max_workspace : 0;
+    MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
+    record.plan = plan_workspace(g.m, g.n, g.k, 1, gemm_element_bytes(g.type),
+                                 accumulator_bytes(g.compute), budget, p ? p->reductions : 0);
+    if (!record.plan.tile_id) return 15;
+    size_t bytes = lt_workspace_bytes(record.plan, &g, budget);
+    memcpy(heuristicResultsArray, &record, sizeof(record));
+    memcpy((char *)heuristicResultsArray + 64, &bytes, sizeof(bytes));
+    *returnAlgoCount = 1;
     return 0;
 }
 

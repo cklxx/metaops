@@ -2,7 +2,10 @@
 
 import ctypes as C
 import math
+import os
+import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -397,3 +400,114 @@ def test_forward_convolution(lib, buffers, channels, spatial, kernel, stride, pa
         assert not fields[1]
     assert destroy(plan) == 0 and lib.cudnnDestroy(h) == 0
     assert lib.cudaStreamDestroy(stream) == 0
+
+
+@pytest.mark.parametrize(
+    "attributes,expected",
+    [
+        ("97 20000", 15),  # too little shared memory per block
+        ("12 4096", 15),  # register file per block cannot hold accumulators
+        ("1 64", 15),  # every supported virtual tile uses at least 128 threads
+        ("81 20000", 15),  # per-SM limit, even if a block could otherwise fit
+        ("82 4096", 15),
+        ("39 64", 15),
+        ("106 0", 15),
+        ("81 -1", 15),  # invalid signed attributes must not wrap to unsigned
+        ("97 24576\n12 8192\n1 128", 0),  # smallest tile fits exactly
+    ],
+)
+def test_heuristic_respects_resource_limits(lib, tmp_path, attributes, expected):
+    snapshot = tmp_path / "attributes.txt"
+    snapshot.write_text(attributes + "\n")
+    env = os.environ.copy()
+    env["METAOPS_CUDA_DEVICE_ATTRIBUTES"] = str(snapshot)
+    script = textwrap.dedent(
+        """
+        import ctypes as C, sys
+        lib=C.CDLL(sys.argv[1]); P=C.c_void_p; ref=C.byref; size=C.c_size_t
+        def create(fn,*args):
+            p=P(); assert getattr(lib,fn)(ref(p),*args)==0; return p
+        h=create('cublasLtCreate')
+        d=create('cublasLtMatmulDescCreate',68,0)
+        a=create('cublasLtMatrixLayoutCreate',14,size(137),size(1024),C.c_int64(137))
+        b=create('cublasLtMatrixLayoutCreate',14,size(1024),size(99),C.c_int64(1024))
+        y=create('cublasLtMatrixLayoutCreate',14,size(137),size(99),C.c_int64(137))
+        result=(C.c_uint64*12)(); count=C.c_int(123)
+        rc=lib.cublasLtMatmulAlgoGetHeuristic(h,d,a,b,y,y,None,1,result,ref(count))
+        assert rc==int(sys.argv[2]), (rc,count.value)
+        assert count.value==(1 if rc==0 else 0), count.value
+        for x in (a,b,y): assert lib.cublasLtMatrixLayoutDestroy(x)==0
+        assert lib.cublasLtMatmulDescDestroy(d)==0
+        assert lib.cublasLtDestroy(h)==0
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, lib._name, str(expected)],
+        env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_heuristic_failure_does_not_return_candidate(lib):
+    result = (C.c_uint64 * 12)()
+    count = C.c_int(99)
+    query = lib.cublasLtMatmulAlgoGetHeuristic
+    for requested, output, returned in [(0, result, REF(count)), (1, None, REF(count)), (1, result, None)]:
+        assert query(None, None, None, None, None, None, None, requested, output, returned) == 7
+        if returned is not None:
+            assert count.value == 0
+    count.value = 99
+    assert query(None, None, None, None, None, None, None, 1, result, REF(count)) == 15
+    assert count.value == 0
+
+
+def test_heuristic_generated_budget_and_mask_contract(lib):
+    # Public API properties over inputs independent of any model trace.
+    import random
+
+    rng = random.Random(147)
+    h = opaque(lib.cublasLtCreate)
+    pref = opaque(lib.cublasLtMatmulPreferenceCreate)
+    for _ in range(180):
+        m, n, k = (rng.randint(1, 2049) for _ in range(3))
+        dt, compute = rng.choice([(14, 68), (2, 68), (0, 68), (2, 64)])
+        desc = opaque(lib.cublasLtMatmulDescCreate, compute, 0)
+        layouts = [
+            opaque(lib.cublasLtMatrixLayoutCreate, dt, SIZE(r), SIZE(c), C.c_int64(r))
+            for r, c in [(m, k), (k, n), (m, n)]
+        ]
+        a, b, y = layouts
+        mask = rng.randrange(8)
+        budget = rng.choice([0, 3, 4, 256, 4096, 65536, 2**20, 2**24])
+        for attr, value in [(1, C.c_uint64(budget)), (3, C.c_uint(mask))]:
+            assert lib.cublasLtMatmulPreferenceSetAttribute(pref, attr, REF(value), SIZE(C.sizeof(value))) == 0
+        results = []
+        for _repeat in range(2):
+            result = (C.c_uint64 * 12)()
+            count = C.c_int()
+            assert lib.cublasLtMatmulAlgoGetHeuristic(h, desc, a, b, y, y, pref, 1, result, REF(count)) == 0
+            assert count.value == 1
+            tile, split, reduction = read_plan(lib, result)
+            assert tile in TILES and 1 <= split <= k
+            assert reduction == 0 or mask & reduction
+            assert result[8] <= budget
+            assert (split == 1) == (reduction == 0)
+            if reduction == 0:
+                assert result[8] == 0
+            results.append(bytes(result))
+        assert results[0] == results[1]
+        for layout in layouts:
+            assert lib.cublasLtMatrixLayoutDestroy(layout) == 0
+        assert lib.cublasLtMatmulDescDestroy(desc) == 0
+    assert lib.cublasLtMatmulPreferenceDestroy(pref) == lib.cublasLtDestroy(h) == 0
+
+
+@pytest.mark.parametrize("lt", [(96, 22000, 1024)], indirect=True)
+def test_partial_tiles_count_as_scheduled_blocks(lib, lt):
+    # Both dimensions contain partial tiles. For 256x128 the actual grid is
+    # 1*172=172 blocks, enough for 78 SMs with one resident + one queued CTA.
+    # Dividing useful element count by tile area incorrectly counts only 64.
+    select, _, _ = lt
+    algo, required = select(0, 7)
+    assert read_plan(lib, algo) == [24, 1, 0]
+    assert required == 0

@@ -48,34 +48,54 @@ static size_t semaphore_bytes(WorkspacePlan plan, int m, int n, int k, size_t ca
 
 enum { K_TILE = 32, PIPELINE_STAGES = 3 };
 
-/* Minimize panel loads among tiles with enough independent work to
+/* Resource feasibility is independent of problem dimensions. The virtual
+ * kernel conservatively reserves one 32-bit register per output accumulator,
+ * plus 32 registers per thread for pointers and staging. */
+static unsigned tile_residency(const WorkspaceTile *tile, unsigned elem) {
+    unsigned area = tile->m * tile->n;
+    unsigned threads = area > 128 * 128 ? 256 : 128;
+    unsigned panels = (tile->m + tile->n) * K_TILE * elem * PIPELINE_STAGES;
+    unsigned registers = threads * ((unsigned)ceil_div_u64(area, threads) + 32);
+    int shared_block = query_device_attr(97, t_current_device);
+    int regs_block = query_device_attr(12, t_current_device);
+    int thread_block = query_device_attr(1, t_current_device);
+    int shared_sm = query_device_attr(81, t_current_device);
+    int regs_sm = query_device_attr(82, t_current_device);
+    int threads_sm = query_device_attr(39, t_current_device);
+    int blocks_sm = query_device_attr(106, t_current_device);
+    if (shared_block <= 0 || regs_block <= 0 || thread_block <= 0 ||
+        shared_sm <= 0 || regs_sm <= 0 || threads_sm <= 0 || blocks_sm <= 0 ||
+        panels > (unsigned)shared_block || registers > (unsigned)regs_block ||
+        threads > (unsigned)thread_block) return 0;
+    unsigned blocks = (unsigned)shared_sm / panels;
+    if (blocks > (unsigned)regs_sm / registers) blocks = (unsigned)regs_sm / registers;
+    if (blocks > (unsigned)threads_sm / threads) blocks = (unsigned)threads_sm / threads;
+    if (blocks > (unsigned)blocks_sm) blocks = (unsigned)blocks_sm;
+    return blocks;
+}
+
+/* Minimize panel loads among tiles with enough launched blocks to
  * populate the SMs and keep one replacement block queued per SM. Estimate
  * residency with staged A/B panels, one register per accumulator and 32
- * more registers per thread. Fall back to the smallest tile for thin grids. */
+ * more registers per thread. Partial edge tiles are full scheduled blocks.
+ * Fall back to the smallest feasible tile for thin grids. */
 static const WorkspaceTile *choose_tile(int m, int n, unsigned elem, unsigned sms) {
-    uint64_t outputs = (uint64_t)m * n;
-    unsigned shared = query_device_attr(81, t_current_device); /* shared memory per SM */
-    unsigned regs = query_device_attr(82, t_current_device);   /* registers per SM */
-    unsigned max_threads = query_device_attr(39, t_current_device);
-    const WorkspaceTile *best = &workspace_tiles[0];
+    const WorkspaceTile *best = NULL;
+    const WorkspaceTile *fallback = NULL;
     uint64_t best_traffic = UINT64_MAX;
     for (size_t i = 0; i < TILE_COUNT; ++i) {
         const WorkspaceTile *tile = &workspace_tiles[i];
-        unsigned area = tile->m * tile->n;
-        unsigned threads = area > 128 * 128 ? 256 : 128;
-        unsigned panels = (tile->m + tile->n) * K_TILE * elem * PIPELINE_STAGES;
-        unsigned blocks = shared / panels;
-        unsigned by_regs = regs / (area + threads * 32);
-        if (blocks > by_regs) blocks = by_regs;
-        if (blocks > max_threads / threads) blocks = max_threads / threads;
-        if (!blocks || outputs / area < (uint64_t)sms * (blocks + 1)) continue;
+        unsigned blocks = tile_residency(tile, elem);
+        if (!blocks) continue;
+        if (!fallback) fallback = tile;
+        if (output_tiles(m, n, tile) < (uint64_t)sms * (blocks + 1)) continue;
         uint64_t traffic = output_tiles(m, n, tile) * (tile->m + tile->n);
         if (traffic < best_traffic) {
             best_traffic = traffic;
             best = tile;
         }
     }
-    return best;
+    return best ? best : fallback;
 }
 
 /* Compare schedules in byte equivalents. Model one issuing block per SM
@@ -89,17 +109,17 @@ static WorkspacePlan plan_workspace(int m, int n, int channels, unsigned positio
     if (m <= 0 || n <= 0 || channels <= 0 || !positions || !elem || !accum || g_hw.num_sms <= 0) return best;
     unsigned sms = (unsigned)g_hw.num_sms;
     const WorkspaceTile *tile = choose_tile(m, n, elem, sms);
+    if (!tile) return best;
     best.tile_id = tile->id;
     uint64_t grid = output_tiles(m, n, tile);
-    if (!mask || grid > capacity / sizeof(int32_t)) return best;
+    if (!mask) return best;
     uint64_t outputs = (uint64_t)m * n;
     uint64_t waves = ceil_div_u64(grid, sms);
-    unsigned partial = (mask & REDUCTION_OUTPUT) ? elem : accum;
-    uint64_t slots = capacity / partial / outputs;
     double peak = elem == 4 ? g_hw.peak_fp32_tflops : g_hw.peak_bf16_tflops;
     double bandwidth = g_hw.hbm_bw_gbps;
     if (g_device_attrs[36] > 0 && g_device_attrs[37] > 0)
         bandwidth = 2.0 * g_device_attrs[36] * g_device_attrs[37] / 8e6; /* DDR kHz, bus bits -> GB/s */
+    if (!(bandwidth > 0) || !(peak > 0)) return best;
     double bytes_per_flop = bandwidth / (1000.0 * peak);
     double area = tile->m * tile->n;
     double panel = fmax((tile->m + tile->n) * elem, 2.0 * area * bytes_per_flop);
@@ -119,7 +139,7 @@ static WorkspacePlan plan_workspace(int m, int n, int channels, unsigned positio
         /* Two leading stages prime each additional pipeline wave. */
         compute += (compute_waves - waves) * startup;
         if (compute >= best_cost) continue;
-        if (mask & REDUCTION_INPLACE) {
+        if ((mask & REDUCTION_INPLACE) && grid <= capacity / sizeof(int32_t)) {
             double cost = compute + waves * area * elem * (2 * split - 1);
             /* Resume the pipeline after waiting on the prior tile. */
             if (grid < sms) cost += (split - 1) * startup;
@@ -128,13 +148,16 @@ static WorkspacePlan plan_workspace(int m, int n, int channels, unsigned positio
                 best = (WorkspacePlan){tile->id, split, REDUCTION_INPLACE};
             }
         }
-        if ((mask & (REDUCTION_COMPUTE | REDUCTION_OUTPUT)) && split <= slots) {
+        /* Each reduction owns its capacity check: accumulating in compute
+         * precision can require more bytes than storing the output type. */
+        for (unsigned scheme = REDUCTION_COMPUTE; scheme <= REDUCTION_OUTPUT; scheme *= 2) {
+            unsigned partial = scheme == REDUCTION_OUTPUT ? elem : accum;
+            if (!(mask & scheme) || split > capacity / partial / outputs) continue;
             double traffic = partial * (compute_waves + (double)waves * split) + elem * (double)waves;
             double cost = compute + area * traffic;
             if (cost < best_cost) {
                 best_cost = cost;
-                best = (WorkspacePlan){tile->id, split,
-                    mask & REDUCTION_OUTPUT ? REDUCTION_OUTPUT : REDUCTION_COMPUTE};
+                best = (WorkspacePlan){tile->id, split, scheme};
             }
         }
     }
@@ -202,6 +225,8 @@ static void init_gemm_workspace(const WorkspaceGemm *g, const WorkspacePlan *sel
     WorkspacePlan plan = selected ? *selected
                                   : plan_workspace(g->m, g->n, g->k, 1, elem, accumulator_bytes(g->compute),
                                                    capacity, REDUCTION_ALL);
+    const WorkspaceTile *tile = workspace_tile(plan.tile_id);
+    if (!tile || !tile_residency(tile, elem)) return;
     size_t bytes = semaphore_bytes(plan, g->m, g->n, g->k, capacity);
     if (!bytes || !device_workspace(workspace, capacity) ||
         !separate_matrix(a, g->ta ? g->k : g->m, g->ta ? g->m : g->k, g->lda, elem, workspace, capacity) ||

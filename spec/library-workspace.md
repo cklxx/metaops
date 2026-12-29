@@ -33,9 +33,14 @@ Explicit Runtime calls, including zero-length calls, retain their usual
    shared memory, registers and thread limits. The virtual kernel uses a
    three-stage pipeline with 32 elements per K step, 128 threads (256
    above 128 × 128), one accumulator register per output and 32 additional
-   registers per thread. Among tiles with enough useful work to fill the
-   SMs and queue one replacement block per SM, minimize A/B panel traffic
-   including edge tiles. Fall back to 64 × 64 for small or narrow grids.
+   registers per thread. Reject tiles exceeding the per-block shared-memory,
+   register or thread limit, or the corresponding per-SM resources and block
+   count. Keep the conservative one-register-per-output model for every
+   accumulator type. Among tiles with enough launched blocks to fill the SMs
+   and queue one replacement block per SM, minimize A/B panel traffic
+   including edge tiles. Count the actual rounded-up grid when checking
+   scheduling capacity: a partly filled edge tile still occupies one CTA.
+   Small or narrow grids fall back to the smallest feasible tile. If none fit, the heuristic returns no candidate.
 2. Compare an unsplit grid with every feasible integer partition count
    up to the SM count. Allow at least two main-loop iterations per
    partition on average. For convolution, split the input channels at
@@ -48,7 +53,9 @@ Explicit Runtime calls, including zero-length calls, retain their usual
 4. Evaluate both permitted reductions for each split. In-place reduction
    pays for sequential updates and exposed waits on underfilled grids.
    Independent reduction writes and rereads one partial matrix per slice.
-   It must fit **all** the partials in the budget. Having space for two
+   Compute-precision and output-precision reductions are evaluated separately;
+   each must fit **all** its partials in the budget. The counter budget applies
+   only to in-place reduction. Having space for two
    matrices does not rule out an in-place plan with three slices. Prefer
    fewer partitions on ties. These scores do not advance the clock.
 
@@ -62,7 +69,10 @@ calls and byte counts can differ.
 - **cuBLAS** uses the default or tensor-op default `cublasGemmEx` algorithm.
   Bind the workspace after setting the stream. A stream change resets the
   binding.
-- **cuBLASLt** honors the workspace budget (zero by default) and reduction mask
+- **cuBLASLt** rejects invalid heuristic output arguments and reports zero
+  candidates for unsupported geometry or resources, rather than returning a
+  zero-filled algorithm as successful. Explicit tile configurations are checked
+  against virtual device resources before initializing counters. It honors the workspace budget (zero by default) and reduction mask
   of the heuristic search. The returned algorithm is copyable. Its tile ID,
   split count and reduction scheme can be read or updated via
   `cublasLtMatmulAlgoConfigGetAttribute` and
