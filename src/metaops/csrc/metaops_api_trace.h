@@ -20,20 +20,24 @@
 static void *metaops_vendor_symbol(const char *name, int *enabled);
 static void metaops_vendor_completed(const char *name, int status);
 static int metaops_vendor_unavailable(const char *name);
+static int metaops_vendor_lifecycle_enter(const char *name);
+static void metaops_vendor_lifecycle_leave(int locked);
 #define METAOPS_LIBRARY(ret, name, signature, arguments) \
     static ret metaops_impl_##name signature; \
     ret name signature { \
         int enabled = 0; \
         void *symbol = metaops_vendor_symbol(#name, &enabled); \
         MetaOpsRange range = metaops_nvtx_enter(#name, 3); \
-        ret result; \
+        ret metaops_result; \
         if (enabled) { \
             ret (*vendor) signature = (ret (*) signature)symbol; \
-            result = vendor ? vendor arguments : (ret)metaops_vendor_unavailable(#name); \
-            metaops_vendor_completed(#name, (int)result); \
-        } else result = metaops_impl_##name arguments; \
-        metaops_nvtx_exit(3, range, (int64_t)(intptr_t)result, 0); \
-        return result; \
+            int locked = metaops_vendor_lifecycle_enter(#name); \
+            metaops_result = vendor ? vendor arguments : (ret)metaops_vendor_unavailable(#name); \
+            metaops_vendor_lifecycle_leave(locked); \
+            metaops_vendor_completed(#name, (int)metaops_result); \
+        } else metaops_result = metaops_impl_##name arguments; \
+        metaops_nvtx_exit(3, range, (int64_t)(intptr_t)metaops_result, 0); \
+        return metaops_result; \
     } \
     static ret metaops_impl_##name signature
 #endif

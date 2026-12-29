@@ -4,6 +4,8 @@ static int vendor_primary_context(void **ctx, int dev) {
 
     if (!ctx)
         return 1;
+    if (dev < 0 || dev >= g_num_gpus)
+        return 101;
     *ctx = (void *)(uintptr_t)(0x2000 + dev);
     return 0;
 }

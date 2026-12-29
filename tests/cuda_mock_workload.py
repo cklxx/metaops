@@ -99,7 +99,7 @@ def workload(barrier):
         call("cudaStreamDestroy", pointer)
     call("cudaStreamSynchronize", None)
     call("cudaStreamQuery", None)
-    call("cudaStreamWaitEvent", None, None, 0)
+    call("cudaStreamWaitEvent", None, None, 0, result=400)
     call("cudaStreamAddCallback", None, cb, None, 0)
     call("cudaEventCreate", ref(pointer))
     call("cudaEventRecord", pointer, None)

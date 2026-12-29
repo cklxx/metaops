@@ -75,19 +75,45 @@ static int vendor_add_elf(VendorModule *module, const unsigned char *base, size_
         if (h->e_shoff > SIZE_MAX - (size_t)h->e_shnum * sizeof(Elf64_Shdr))
             return 209;
         size = h->e_shoff + (size_t)h->e_shnum * sizeof(Elf64_Shdr);
+        const Elf64_Shdr *sections = vendor_sections(base);
+        for (unsigned i = 0; i < h->e_shnum; ++i) {
+            if (sections[i].sh_type == SHT_NOBITS)
+                continue;
+            if (sections[i].sh_offset > SIZE_MAX - sections[i].sh_size)
+                return 209;
+            size_t end = sections[i].sh_offset + sections[i].sh_size;
+            if (end > size)
+                size = end;
+        }
     }
     if (h->e_shoff > size || h->e_shnum > (size - h->e_shoff) / sizeof(Elf64_Shdr))
         return 209;
+    const Elf64_Shdr *sections = vendor_sections(base);
+    for (unsigned i = 0; i < h->e_shnum; ++i) {
+        const Elf64_Shdr *sec = &sections[i];
+        if (sec->sh_type != SHT_NOBITS && (sec->sh_offset > size || sec->sh_size > size - sec->sh_offset))
+            return 209;
+    }
     VendorImage *image = calloc(1, sizeof(*image));
     if (!image)
         return 2;
-    *image = (VendorImage){base, size, owned, module->images};
+    if (!owned) {
+        unsigned char *copy = malloc(size);
+        if (!copy) {
+            free(image);
+            return 2;
+        }
+        memcpy(copy, base, size);
+        base = copy;
+    }
+    *image = (VendorImage){base, size, 1, module->images};
     module->images = image;
     return 0;
 }
 static int vendor_load_image(void **out, const void *input) {
     if (!out || !input)
         return 1;
+    *out = NULL;
     const unsigned char *base = input;
     uint32_t magic;
     memcpy(&magic, base, 4);
@@ -164,13 +190,13 @@ static int vendor_load_image(void **out, const void *input) {
                         if (flags & 0x2000) {
                             lib = dlopen("liblz4.so.1", RTLD_NOW | RTLD_LOCAL);
                             int (*unpack)(const char *, char *, int, int) =
-                                lib ? dlsym(lib, "LZ4_decompress_safe") : NULL;
+                                lib ? metaops_real_dlsym(lib, "LZ4_decompress_safe") : NULL;
                             if (unpack)
                                 rc = unpack((const char *)data, (char *)expanded, cs, usize);
                         } else if (flags & 0x8000) {
                             lib = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
                             size_t (*unpack)(void *, size_t, const void *, size_t) =
-                                lib ? dlsym(lib, "ZSTD_decompress") : NULL;
+                                lib ? metaops_real_dlsym(lib, "ZSTD_decompress") : NULL;
                             if (unpack) {
                                 size_t got = unpack(expanded, usize, data, cs);
                                 if (got <= usize)
@@ -179,7 +205,7 @@ static int vendor_load_image(void **out, const void *input) {
                         } else {
                             lib = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
                             int (*unpack)(void *, unsigned long *, const void *, unsigned long) =
-                                lib ? dlsym(lib, "uncompress") : NULL;
+                                lib ? metaops_real_dlsym(lib, "uncompress") : NULL;
                             unsigned long got = usize;
                             if (unpack && unpack(expanded, &got, data, payload) == 0)
                                 rc = got;
@@ -204,6 +230,49 @@ static int vendor_load_image(void **out, const void *input) {
             }
             cursor += hs + payload;
         }
+    }
+    /* Runtime registers fatbins for multiple architectures before knowing which
+     * functions will be used. Keep an empty lazy registration; function lookup
+     * still fails if no executable image exists for this virtual device. */
+    *out = module;
+    return 0;
+}
+/* Own the file image and validate its bounded extent before parsing. */
+static int vendor_load_file(void **out, const char *path) {
+    if (!out || !path)
+        return 1;
+    *out = NULL;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return 301;
+    struct stat st;
+    if (fstat(fileno(file), &st) || st.st_size < 64 || st.st_size > (1LL << 30)) {
+        fclose(file);
+        return 209;
+    }
+    size_t size = st.st_size;
+    unsigned char *data = malloc(size);
+    if (!data) {
+        fclose(file);
+        return 2;
+    }
+    int ok = fread(data, 1, size, file) == size;
+    fclose(file);
+    if (!ok) {
+        free(data);
+        return 304;
+    }
+    VendorModule *module = calloc(1, sizeof(*module));
+    if (!module) {
+        free(data);
+        return 2;
+    }
+    pthread_mutex_init(&module->mutex, NULL);
+    int rc = vendor_add_elf(module, data, size, 1);
+    if (rc) {
+        free(data);
+        vendor_unload_image(module);
+        return rc;
     }
     *out = module;
     return 0;
@@ -256,7 +325,12 @@ static int vendor_get_function(void **out, void *mod, const char *name) {
                         if (attr == 5 && len == 12) {
                             unsigned dims[3];
                             memcpy(dims, p + 4, 12);
-                            maxthreads = dims[0] * dims[1] * dims[2];
+                            uint64_t product = (uint64_t)dims[0] * dims[1];
+                            if (!product || !dims[2] || product > 1024 || product * dims[2] > 1024) {
+                                pthread_mutex_unlock(&module->mutex);
+                                return 209;
+                            }
+                            maxthreads = product * dims[2];
                         }
                         p += 4 + len;
                     } else
@@ -333,6 +407,11 @@ static int vendor_global_address(uint64_t *out, size_t *bytes, void *handle, con
                 const char *n = names + sym->st_name;
                 if (!memchr(n, 0, strings->sh_size - sym->st_name) || strcmp(n, name))
                     continue;
+                const Elf64_Shdr *data = &sections[sym->st_shndx];
+                if (sym->st_value > data->sh_size || sym->st_size > data->sh_size - sym->st_value) {
+                    pthread_mutex_unlock(&module->mutex);
+                    return 209;
+                }
                 VendorGlobal *g = calloc(1, sizeof(*g));
                 if (!g) {
                     pthread_mutex_unlock(&module->mutex);
@@ -348,7 +427,6 @@ static int vendor_global_address(uint64_t *out, size_t *bytes, void *handle, con
                     pthread_mutex_unlock(&module->mutex);
                     return 2;
                 }
-                const Elf64_Shdr *data = &sections[sym->st_shndx];
                 if (data->sh_type != SHT_NOBITS && data->sh_offset <= im->size &&
                     sym->st_value <= im->size - data->sh_offset &&
                     sym->st_size <= im->size - data->sh_offset - sym->st_value)
@@ -436,6 +514,12 @@ static int vendor_occupancy(int *out, void *func, int threads, size_t dynamic) {
     if (!out || !func || threads <= 0)
         return 1;
     VendorFunction *f = func;
+    if (threads > f->maxthreads || threads > query_device_attr(1, t_current_device) ||
+        dynamic > (size_t)query_device_attr(97, t_current_device) ||
+        (size_t)f->shared > (size_t)query_device_attr(97, t_current_device) - dynamic) {
+        *out = 0;
+        return 0;
+    }
     int n = query_device_attr(106, t_current_device), warps = (threads + 31) / 32;
     int bythreads = query_device_attr(39, t_current_device) / (warps * 32);
     if (n > bythreads)

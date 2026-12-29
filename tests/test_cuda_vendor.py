@@ -119,6 +119,7 @@ def child_contract(image):
         again.value
     )
     assert resolver(b"cuUnknownForVendorTest", ref(function), 12000, 0, ref(status)) == 0
+    assert function.value and status.value == 0
     assert C.CFUNCTYPE(C.c_int)(function.value)() == 801
     table = ptr()
     assert lib.cuGetExportTable(ref(table), C.create_string_buffer(bytes(16))) == 801
@@ -296,4 +297,319 @@ int cudnnDestroy(void *p) {{ free(p); return 0; }}
         f"import ctypes as C; p=C.c_void_p(); assert C.CDLL(None).{create}(C.byref(p))=={failure}",
         tmp_path,
         **{variable: str(shim)},
+    )
+
+
+def test_module_owns_input_and_loads_files(shim, tmp_path):
+    path = str(Path(__file__).resolve())
+    run(
+        shim,
+        f"""import ctypes as C, runpy
+from pathlib import Path
+l=C.CDLL(None); p=C.c_void_p; ref=C.byref
+image=runpy.run_path({path!r})['cubin']()
+buffer=C.create_string_buffer(image); module=p(); function=p(); v=C.c_int()
+assert l.cuModuleLoadData(ref(module),buffer)==0
+C.memset(buffer,0,len(image))
+assert l.cuModuleGetFunction(ref(function),module,b'synthetic')==0
+assert l.cuFuncGetAttribute(ref(v),4,function)==0 and v.value==40
+assert l.cuOccupancyMaxActiveBlocksPerMultiprocessor(ref(v),function,2147483647,C.c_size_t(-1))==0 and v.value==0
+assert l.cuModuleUnload(module)==0
+Path('kernel.cubin').write_bytes(image)
+assert l.cuModuleLoad(ref(module),b'kernel.cubin')==0
+Path('kernel.cubin').unlink()
+assert l.cuModuleGetFunction(ref(function),module,b'synthetic')==0
+assert l.cuModuleUnload(module)==0
+assert l.cuModuleLoad(ref(module),b'missing.cubin')==301
+Path('bad.cubin').write_bytes(image[:70])
+assert l.cuModuleLoad(ref(module),b'bad.cubin')==209
+assert module.value is None
+""",
+        tmp_path,
+        METAOPS_CUBLASLT_LIBRARY="/unused/vendor.so",
+    )
+
+
+def test_mixed_runtime_driver_lifetimes_and_concurrency(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
+l=C.CDLL(None); p=C.c_void_p; ref=C.byref
+for event in [False,True]:
+ create=l.cudaEventCreate if event else l.cudaStreamCreate
+ destroy=l.cuEventDestroy_v2 if event else l.cuStreamDestroy_v2
+ query=l.cudaEventQuery if event else l.cudaStreamQuery
+ h=p(); assert create(ref(h))==0
+ assert query(h)==0 and destroy(h)==0
+ assert query(h)==400 and destroy(h)==400
+ assert query(p(0x12345678))==400
+ assert create(None)==1
+
+def worker(i):
+ for _ in range(50):
+  stream,event=p(),p()
+  assert l.cuStreamCreate(ref(stream),1)==0
+  assert l.cudaEventCreate(ref(event))==0
+  assert l.cuEventRecord(event,stream)==0
+  assert l.cudaStreamWaitEvent(stream,event,0)==0
+  assert l.cudaEventDestroy(event)==0
+  assert l.cudaStreamDestroy(stream)==0
+ return i
+with ThreadPoolExecutor(max_workers=8) as pool: assert list(pool.map(worker,range(8)))==list(range(8))
+""",
+        tmp_path,
+    )
+
+
+def test_dynamic_lookup_uses_configured_backend(shim, tmp_path):
+    source = tmp_path / "vendor.c"
+    source.write_text("""#include <stddef.h>
+size_t cublasLtGetVersion(void) {return 130101;}
+int cublasGetProperty(int p,int *v) {int a[3]={13,1,1}; *v=a[p]; return 0;}
+int cublasCreate_v2(void **h) {*h=(void *)0x5678; return 0;}
+int vendor_unwrapped_extension(void) {return 719;}
+int cublasLtCreate(void **h) {*h=(void *)0x1234; return 0;}
+int cublasLtDestroy(void *h) {return h==(void *)0x1234?0:7;}
+int cublasGemmEx_64(void *h,int ta,int tb,long m,long n,long k,const void *alpha,
+ const void *a,int at,long lda,const void *b,int bt,long ldb,const void *beta,
+ void *c,int ct,long ldc,int compute,int algo) {return m==4294967297L && n==3 && k==5 && ldc==4294967297L?0:7;}
+""")
+    vendor = tmp_path / "libcublas.so.13"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(vendor)], check=True)
+    run(
+        shim,
+        """import ctypes as C
+p=C.c_void_p; ref=C.byref; i=C.c_int64
+# A bare SONAME uses the configured backend even when absent from the loader path.
+l=C.CDLL('libcublas.so.13'); h=p()
+assert l.cublasCreate_v2(ref(h))==0 and h.value==0x5678
+assert l.cublasGemmEx_64(h,0,0,i(4294967297),i(3),i(5),None,None,0,i(4294967297),None,0,i(5),None,None,0,i(4294967297),68,-1)==0
+# BLAS-only configuration resolves Lt from the same dependency graph.
+lt=C.CDLL('libcublasLt.so.13'); assert lt.cublasLtCreate(ref(h))==0 and h.value==0x1234
+assert lt.cublasLtDestroy(h)==0
+# Global dependency loading keeps unwrapped symbols for framework linking.
+global_lib=C.CDLL('libcublas.so.13',mode=C.RTLD_GLOBAL)
+assert global_lib.vendor_unwrapped_extension()==719
+""",
+        tmp_path,
+        METAOPS_CUBLAS_LIBRARY=str(vendor),
+    )
+
+
+def test_virtual_blas_modes_and_batched_forms(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+l=C.CDLL(None); ref=C.byref; h=C.c_void_p(); v=C.c_int()
+assert l.cublasCreate_v2(ref(h))==0
+for setter,getter in [('cublasSetPointerMode_v2','cublasGetPointerMode_v2'),('cublasSetMathMode','cublasGetMathMode'),('cublasSetAtomicsMode','cublasGetAtomicsMode')]:
+ assert getattr(l,setter)(h,1)==0
+ assert getattr(l,getter)(h,ref(v))==0 and v.value==1
+assert l.cublasGemmBatchedEx(h,0,0,7,9,11,None,None,0,7,None,0,11,None,None,0,7,3,68,-1)==0
+assert l.cublasSgemmBatched(h,0,0,7,9,11,None,None,7,None,11,None,None,7,3)==0
+assert l.cublasDestroy_v2(h)==0
+""",
+        tmp_path,
+    )
+
+
+def test_memset_workspace_bounds(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+l=C.CDLL(None); p=C.c_void_p(); ref=C.byref; z=C.c_size_t
+assert l.cudaMalloc(ref(p),z(32))==0
+assert l.cudaMemset(p,5,z(32))==0
+assert l.cudaMemset(C.c_void_p(p.value+24),0,z(9))==1
+assert l.cudaMemset(p,0,z(-1))==1
+assert l.cudaMemset(None,0,z(1))==1
+assert l.cudaMemset(None,0,z(0))==0
+assert C.c_ubyte.from_address(p.value+31).value==5
+assert l.cudaFree(p)==0
+""",
+        tmp_path,
+        METAOPS_CUBLASLT_LIBRARY="/unused/vendor.so",
+    )
+
+
+def test_lazy_fatbin_registration_without_matching_arch(shim, tmp_path):
+    image = cubin()
+    header = bytearray(64)
+    struct.pack_into("<HHIQ", header, 0, 2, 0x101, 64, len(image))
+    struct.pack_into("<I", header, 28, 90)
+    fat = struct.pack("<IHHQ", 0xBA55ED50, 1, 16, len(header) + len(image)) + header + image
+    run(
+        shim,
+        f"""import ctypes as C
+l=C.CDLL(None); m=C.c_void_p(); f=C.c_void_p(); b=C.create_string_buffer({bytes(fat)!r})
+assert l.cuModuleLoadData(C.byref(m),b)==0
+assert l.cuModuleGetFunction(C.byref(f),m,b'synthetic')==500
+assert l.cuModuleUnload(m)==0
+""",
+        tmp_path,
+        METAOPS_CUBLASLT_LIBRARY="/unused/vendor.so",
+    )
+
+
+def test_concurrent_vendor_lifecycle_and_nested_alias(shim, tmp_path):
+    source = tmp_path / "vendor.c"
+    source.write_text("""#include <stdlib.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include <stddef.h>
+static atomic_int active;
+size_t cublasLtGetVersion(void) {return 130101;}
+int cublasGetProperty(int p,int *v) {int a[3]={13,1,1}; *v=a[p];return 0;}
+int cublasLtCreate(void **h) {*h=malloc(8);return *h?0:3;}
+int cublasLtDestroy(void *h) {free(h);return 0;}
+int cublasCreate_v2(void **h) {
+ if(atomic_fetch_add(&active,1)) {atomic_fetch_sub(&active,1);return 1;}
+ usleep(2000);int r=cublasLtCreate(h);atomic_fetch_sub(&active,1);return r;
+}
+int cublasDestroy_v2(void *h) {return cublasLtDestroy(h);}
+""")
+    vendor = tmp_path / "vendor.so"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(vendor)], check=True)
+    run(
+        shim,
+        """import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
+l=C.CDLL('libcublas.so.13')
+def worker(i):
+ for _ in range(12):
+  h=C.c_void_p()
+  assert l.cublasCreate_v2(C.byref(h))==0
+  assert l.cublasDestroy_v2(h)==0
+ return i
+with ThreadPoolExecutor(max_workers=8) as pool:assert list(pool.map(worker,range(8)))==list(range(8))
+""",
+        tmp_path,
+        METAOPS_CUBLAS_LIBRARY=str(vendor),
+    )
+
+
+def test_driver_context_switching_is_thread_local(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
+l=C.CDLL(None); p=C.c_void_p; ref=C.byref
+contexts=[]
+for dev in range(2):
+ c=p();assert l.cuDevicePrimaryCtxRetain(ref(c),dev)==0;contexts.append(c)
+
+def worker(dev):
+ assert l.cuCtxSetCurrent(contexts[dev])==0
+ out=C.c_int();ctx=p()
+ assert l.cuCtxGetDevice(ref(out))==0 and out.value==dev
+ assert l.cuCtxSetCurrent(None)==0
+ assert l.cuCtxGetCurrent(ref(ctx))==0 and ctx.value is None
+ assert l.cuCtxPushCurrent_v2(contexts[dev])==0
+ assert l.cuCtxGetDevice(ref(out))==0 and out.value==dev
+ assert l.cuCtxPopCurrent_v2(ref(ctx))==0 and ctx.value==contexts[dev].value
+ assert l.cuCtxGetCurrent(ref(ctx))==0 and ctx.value is None
+ assert l.cudaSetDevice(dev)==0
+ assert l.cudaSetDevice(999)==101
+ assert l.cuCtxGetDevice(ref(out))==0 and out.value==dev
+ return dev
+with ThreadPoolExecutor(max_workers=2) as pool: assert list(pool.map(worker,[0,1]))==[0,1]
+""",
+        tmp_path,
+        METAOPS_CUBLASLT_LIBRARY="/unused/vendor.so",
+    )
+
+
+def test_rtld_next_keeps_callers_symbol_scope(shim, tmp_path):
+    first = tmp_path / "first.c"
+    second = tmp_path / "second.c"
+    first.write_text("""#define _GNU_SOURCE
+#include <dlfcn.h>
+int audit_value(void) {return 17;}
+int audit_next(void) {int (*fn)(void)=dlsym(RTLD_NEXT,"audit_value");return fn?fn():-1;}
+""")
+    second.write_text("int audit_value(void) {return 29;}")
+    for source in [first, second]:
+        subprocess.run(
+            ["cc", "-shared", "-fPIC", str(source), "-o", str(source.with_suffix(".so")), "-ldl"], check=True
+        )
+    # One order puts the interposer before the caller, where resolving NEXT
+    # relative to the interposer would incorrectly find the caller's own symbol.
+    for preload in [
+        f"{first.with_suffix('.so')}:{shim}:{second.with_suffix('.so')}",
+        f"{shim}:{first.with_suffix('.so')}:{second.with_suffix('.so')}",
+    ]:
+        run(shim, "import ctypes as C; assert C.CDLL(None).audit_next()==29", tmp_path, LD_PRELOAD=preload)
+
+
+def test_default_explicit_blas_loading(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+for soname in ['libcublas.so.12', 'libcublasLt.so.12']:
+ l=C.CDLL(soname);h=C.c_void_p()
+ create=l.cublasLtCreate if 'Lt' in soname else l.cublasCreate_v2
+ destroy=l.cublasLtDestroy if 'Lt' in soname else l.cublasDestroy_v2
+ assert create(C.byref(h))==0 and h.value
+ assert destroy(h)==0
+""",
+        tmp_path,
+    )
+
+
+def test_rtld_default_keeps_local_dependency_scope(shim, tmp_path):
+    dependency = tmp_path / "dependency.c"
+    dependency.write_text("int audit_local_value(void) {return 37;}")
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", str(dependency), "-o", str(tmp_path / "dependency.so")], check=True
+    )
+    caller = tmp_path / "caller.c"
+    caller.write_text("""#define _GNU_SOURCE
+#include <dlfcn.h>
+extern int audit_local_value(void);
+int audit_local_lookup(void) {
+ int (*fn)(void)=dlsym(RTLD_DEFAULT,"audit_local_value");
+ return fn?fn():-1;
+}
+int audit_direct(void) {return audit_local_value();}
+""")
+    subprocess.run(
+        [
+            "cc",
+            "-shared",
+            "-fPIC",
+            str(caller),
+            "-o",
+            str(tmp_path / "caller.so"),
+            "-L" + str(tmp_path),
+            "-Wl,-rpath," + str(tmp_path),
+            "-l:dependency.so",
+            "-ldl",
+        ],
+        check=True,
+    )
+    run(
+        shim,
+        "import ctypes as C; assert C.CDLL('./caller.so', mode=C.RTLD_LOCAL).audit_local_lookup()==37",
+        tmp_path,
+    )
+
+
+def test_virtual_blas_rejects_destroyed_and_unknown_state(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+l=C.CDLL(None);h=C.c_void_p();v=C.c_int();stream=C.c_void_p()
+assert l.cublasCreate_v2(C.byref(h))==0
+assert l.cublasDestroy_v2(h)==0
+for handle in [h,C.c_void_p(0x12345678)]:
+ assert l.cublasDestroy_v2(handle)==7
+ assert l.cublasSetStream_v2(handle,None)==7
+ assert l.cublasSetWorkspace_v2(handle,None,C.c_size_t(0))==7
+ assert l.cublasGetStream_v2(handle,C.byref(stream))==7
+ for setter,getter in [('cublasSetPointerMode_v2','cublasGetPointerMode_v2'),('cublasSetMathMode','cublasGetMathMode'),('cublasSetAtomicsMode','cublasGetAtomicsMode')]:
+  assert getattr(l,setter)(handle,1)==7
+  assert getattr(l,getter)(handle,C.byref(v))==7
+""",
+        tmp_path,
     )

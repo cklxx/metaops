@@ -23,15 +23,21 @@ METAOPS_API(CUresult, cuCtxGetLimit, 1, (size_t *value, int limit), (value, limi
 METAOPS_API(CUresult, cuCtxPopCurrent, 1, (void **ctx), (ctx)) {
     if (!ctx || !vendor_ctx_depth)
         return 201;
-    *ctx = (void *)(uintptr_t)(0x2000 + t_current_device);
-    t_current_device = (int)((uintptr_t)vendor_ctx_stack[--vendor_ctx_depth] - 0x2000);
+    *ctx = t_context_detached ? NULL : (void *)(uintptr_t)(0x2000 + t_current_device);
+    CUcontext previous = vendor_ctx_stack[--vendor_ctx_depth];
+    t_context_detached = previous == NULL;
+    if (previous)
+        t_current_device = (int)((uintptr_t)previous - 0x2000);
     return 0;
 }
 METAOPS_API(CUresult, cuCtxPopCurrent_v2, 1, (void **ctx), (ctx)) {
     if (!ctx || !vendor_ctx_depth)
         return 201;
-    *ctx = (void *)(uintptr_t)(0x2000 + t_current_device);
-    t_current_device = (int)((uintptr_t)vendor_ctx_stack[--vendor_ctx_depth] - 0x2000);
+    *ctx = t_context_detached ? NULL : (void *)(uintptr_t)(0x2000 + t_current_device);
+    CUcontext previous = vendor_ctx_stack[--vendor_ctx_depth];
+    t_context_detached = previous == NULL;
+    if (previous)
+        t_current_device = (int)((uintptr_t)previous - 0x2000);
     return 0;
 }
 METAOPS_API(CUresult, cuCtxPushCurrent, 1, (void *ctx), (ctx)) {
@@ -39,7 +45,9 @@ METAOPS_API(CUresult, cuCtxPushCurrent, 1, (void *ctx), (ctx)) {
         return 201;
     if (vendor_ctx_depth == 64)
         return 2;
-    vendor_ctx_stack[vendor_ctx_depth++] = (void *)(uintptr_t)(0x2000 + t_current_device);
+    vendor_ctx_stack[vendor_ctx_depth++] =
+        t_context_detached ? NULL : (void *)(uintptr_t)(0x2000 + t_current_device);
+    t_context_detached = 0;
     t_current_device = (int)((uintptr_t)ctx - 0x2000);
     return 0;
 }
@@ -48,7 +56,9 @@ METAOPS_API(CUresult, cuCtxPushCurrent_v2, 1, (void *ctx), (ctx)) {
         return 201;
     if (vendor_ctx_depth == 64)
         return 2;
-    vendor_ctx_stack[vendor_ctx_depth++] = (void *)(uintptr_t)(0x2000 + t_current_device);
+    vendor_ctx_stack[vendor_ctx_depth++] =
+        t_context_detached ? NULL : (void *)(uintptr_t)(0x2000 + t_current_device);
+    t_context_detached = 0;
     t_current_device = (int)((uintptr_t)ctx - 0x2000);
     return 0;
 }
@@ -177,7 +187,7 @@ METAOPS_API(CUresult, cuStreamCreate, 1, (void **stream, unsigned flags), (strea
     return rc ? rc : (*stream ? 0 : 2);
 }
 METAOPS_API(CUresult, cuStreamDestroy_v2, 1, (void *stream), (stream)) {
-    return (uintptr_t)stream > 2 ? metaops_impl_cudaStreamDestroy(stream) : 400;
+    return metaops_impl_cudaStreamDestroy(stream);
 }
 METAOPS_API(CUresult, cuStreamEndCapture, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuStreamGetCaptureInfo_v2, 1, (void), ()) { return 801; }
