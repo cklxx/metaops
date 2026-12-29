@@ -138,12 +138,13 @@ def test_gemm_rebinding_and_invalid_buffers(lib, buffers):
 
 
 @pytest.fixture
-def lt(lib, buffers):
+def lt(lib, buffers, request):
     h = opaque(lib.cublasLtCreate)
     desc = opaque(lib.cublasLtMatmulDescCreate, 68, 0)
     pref = opaque(lib.cublasLtMatmulPreferenceCreate)
     layouts = []
-    for rows, cols in [(137, 1024), (1024, 99), (137, 99)]:
+    m, n, k = getattr(request, "param", (137, 99, 1024))
+    for rows, cols in [(m, k), (k, n), (m, n)]:
         layouts.append(opaque(lib.cublasLtMatrixLayoutCreate, 14, SIZE(rows), SIZE(cols), C.c_int64(rows)))
     la, lb, ld = layouts
     a, b, c, w = buffers
@@ -207,6 +208,42 @@ def test_lt_planning(lib, buffers, lt, budget, mask, scheme):
     check(buffers[-1], required if scheme == 1 else 0)
 
 
+@pytest.mark.parametrize("lt", [(640, 640, 1536)], indirect=True)
+def test_scratch_capacity_does_not_force_parallel_reduction(lib, buffers, lt):
+    # 100 output tiles on 78 SMs. Three partitions issue in four waves.
+    # Two independent matrices fit, but do not exclude the in-place plan.
+    select, run, _ = lt
+    plane = 640 * 640 * 2
+    for budget in (4096, 2 * plane):
+        algo, size = select(budget, 7)
+        assert read_plan(lib, algo) == [15, 3, 1]
+        assert size == 100 * 4
+        run(algo, budget)
+        check(buffers[-1], size)
+
+    algo, size = select(2 * plane, 4)
+    assert read_plan(lib, algo) == [15, 2, 4]
+    assert size == 2 * plane
+    run(algo, size)
+    check(buffers[-1], 0)
+
+    # GemmEx and Lt share the planner, including the tensor-op default.
+    h = opaque(lib.cublasCreate_v2)
+    assert lib.cublasSetWorkspace_v2(h, buffers[-1], SIZE(2 * plane)) == 0
+    gemm(lib, h, buffers, 640, 640, 1536, trans=1, algo=99)
+    check(buffers[-1], 400)
+    assert lib.cublasDestroy_v2(h) == 0
+
+
+@pytest.mark.parametrize("lt", [(3072, 3072, 512)], indirect=True)
+def test_tile_selection_precedes_split_search(lib, lt):
+    # A fully occupied grid can reuse larger panels even without scratch.
+    select, _, _ = lt
+    algo, required = select(0, 7)
+    assert read_plan(lib, algo) == [23, 1, 0]
+    assert required == 0
+
+
 def test_lt_explicit_tile_and_reduction(lib, buffers, lt):
     select, run, la = lt
     algo, _ = select(4096, 7)
@@ -243,7 +280,9 @@ def test_lt_explicit_tile_and_reduction(lib, buffers, lt):
         (512, (4, 4), 1, 1, 0, 4),
         (64, (13, 13), 3, 1, 0, 8),
         (64, (19, 19), 3, 2, 1, 8),
-        (32, (5, 6, 9), 3, 1, 0, 8),
+        # One channel tile cannot split, even with 27 filter positions.
+        (32, (5, 6, 9), 3, 1, 0, 0),
+        (64, (5, 6, 9), 3, 1, 0, 8),
     ],
 )
 def test_forward_convolution(lib, buffers, channels, spatial, kernel, stride, pad, extent):

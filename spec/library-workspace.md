@@ -28,18 +28,29 @@ Explicit Runtime calls, including zero-length calls, retain their usual
 
 ## How the virtual device chooses a plan
 
-1. Enumerate 64 × 64, 64 × 128, 128 × 64, 128 × 128, 128 × 256 and
-   256 × 128 thread-block tiles. Evaluate the unsplit grid and power-of-two
-   K partitions up to the SM count and the available 128-bit K vectors.
-2. Honor the reduction mask and workspace budget. Prefer independent
-   partial matrices if two or more fit. Otherwise consider in-place
-   reduction when its counters fit. With no usable budget only the unsplit
-   grid is eligible.
-3. Estimate waves assuming one resident block per SM. Compare panel traffic
-   with arithmetic cost using the device's peak throughput and bandwidth.
-   Add partial-result reads and writes. Pick the lowest estimated cost,
-   preferring fewer partitions on a tie. These scores select a schedule
-   without adding time to the existing clock model.
+1. Select a tile before deciding whether to split K. For each supported
+   tile (64 × 64 through 256 × 128), estimate resident blocks from SM
+   shared memory, registers and thread limits. The virtual kernel uses a
+   three-stage pipeline with 32 elements per K step, 128 threads (256
+   above 128 × 128), one accumulator register per output and 32 additional
+   registers per thread. Among tiles with enough useful work to fill the
+   SMs and queue one replacement block per SM, minimize A/B panel traffic
+   including edge tiles. Fall back to 64 × 64 for small or narrow grids.
+2. Compare an unsplit grid with every feasible integer partition count
+   up to the SM count. Allow at least two main-loop iterations per
+   partition on average. For convolution, split the input channels at
+   each filter position. For a filter of volume V, C input channels and
+   S slices, the longest slice takes `V * ceil(C / (32 * S))` steps.
+3. Estimate waves with one issuing block per SM. Score panel loads,
+   arithmetic, pipeline startup and output traffic in byte equivalents.
+   A device snapshot supplying memory clock and bus width overrides
+   profile bandwidth. The throughput estimate comes from the GPU profile.
+4. Evaluate both permitted reductions for each split. In-place reduction
+   pays for sequential updates and exposed waits on underfilled grids.
+   Independent reduction writes and rereads one partial matrix per slice.
+   It must fit **all** the partials in the budget. Having space for two
+   matrices does not rule out an in-place plan with three slices. Prefer
+   fewer partitions on ties. These scores do not advance the clock.
 
 This is a deterministic simulator policy. Vendor libraries may choose
 different kernels, tiles or reductions for the same dimensions. The
@@ -80,3 +91,4 @@ trigger a clear. The normal virtual-memory backing policy still applies.
 - [Matrix tiling and waves](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
 - [Implicit GEMM convolution dimensions](https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html)
 - [CUTLASS serial split-K convolution workspace](https://github.com/NVIDIA/cutlass/blob/v4.2.1/include/cutlass/conv/device/implicit_gemm_convolution.h#L205-L251)
+- [CUTLASS forward convolution channel partitioning](https://github.com/NVIDIA/cutlass/blob/v4.2.1/include/cutlass/conv/conv2d_problem_size.h#L372-L378)

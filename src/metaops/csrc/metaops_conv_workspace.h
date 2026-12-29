@@ -173,7 +173,8 @@ static size_t conv_clear_bytes(const MetaCudnnDesc *d) {
         k *= w[i + 2];
         if (m > INT_MAX || k > INT_MAX) return 0;
     }
-    WorkspacePlan plan = plan_workspace((int)m, (int)n, (int)k, elem, accum, g_small_limit, REDUCTION_INPLACE);
+    WorkspacePlan plan = plan_workspace((int)m, (int)n, (int)w[1], (unsigned)(k / w[1]),
+                                        elem, accum, g_small_limit, REDUCTION_INPLACE);
     return semaphore_bytes(plan, (int)m, (int)n, (int)k, g_small_limit);
 }
 

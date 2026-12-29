@@ -2141,7 +2141,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoGetHeuristic,
             const MetaLtPreference *p = pref;
             size_t budget = p ? p->max_workspace : 0;
             MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
-            record.plan = plan_workspace(g.m, g.n, g.k, gemm_element_bytes(g.type),
+            record.plan = plan_workspace(g.m, g.n, g.k, 1, gemm_element_bytes(g.type),
                                          accumulator_bytes(g.compute), budget, p ? p->reductions : 0);
             size_t bytes = lt_workspace_bytes(record.plan, &g, budget);
             memcpy(heuristicResultsArray, &record, sizeof(record));
