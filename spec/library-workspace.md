@@ -69,9 +69,14 @@ calls and byte counts can differ.
 - **cuBLAS** uses the default or tensor-op default `cublasGemmEx` algorithm.
   Bind the workspace after setting the stream. A stream change resets the
   binding.
-- **cuBLASLt** rejects invalid heuristic output arguments and reports zero
-  candidates for unsupported geometry or resources, rather than returning a
-  zero-filled algorithm as successful. Explicit tile configurations are checked
+- **cuBLASLt** rejects invalid heuristic output arguments. Geometry beyond the
+  virtual planner (including batching, row-major layouts, mixed types and
+  extended attributes) returns success with one tagged simulation-only candidate
+  and zero workspace. Some framework paths reject a zero-candidate response even
+  when the query succeeds. This fallback tag cannot be decoded as a workspace
+  plan, so simulated execution does not invent counter initialization. Invalid
+  output arguments and impossible virtual resource limits retain their error
+  statuses. Explicit tile configurations are checked
   against virtual device resources before initializing counters. It honors the workspace budget (zero by default) and reduction mask
   of the heuristic search. The returned algorithm is copyable. Its tile ID,
   split count and reduction scheme can be read or updated via

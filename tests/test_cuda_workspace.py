@@ -443,7 +443,11 @@ def test_heuristic_respects_resource_limits(lib, tmp_path, attributes, expected)
     )
     result = subprocess.run(
         [sys.executable, "-c", script, lib._name, str(expected)],
-        env=env, capture_output=True, text=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
 
@@ -459,6 +463,44 @@ def test_heuristic_failure_does_not_return_candidate(lib):
     count.value = 99
     assert query(None, None, None, None, None, None, None, 1, result, REF(count)) == 15
     assert count.value == 0
+
+
+@pytest.mark.parametrize("variant", ["batch", "row_major", "fp8", "mixed", "extended"])
+def test_heuristic_unmodeled_geometry_allows_framework_fallback(lib, buffers, variant):
+    h = opaque(lib.cublasLtCreate)
+    desc = opaque(lib.cublasLtMatmulDescCreate, 68, 0)
+    types = [28, 28, 14] if variant == "fp8" else [2, 2, 0] if variant == "mixed" else [14] * 3
+    layouts = [
+        opaque(lib.cublasLtMatrixLayoutCreate, dt, SIZE(r), SIZE(c), C.c_int64(r))
+        for dt, (r, c) in zip(types, [(137, 1024), (1024, 99), (137, 99)], strict=True)
+    ]
+    if variant in {"batch", "row_major"}:
+        for layout in layouts:
+            attr, value = (5, 2) if variant == "batch" else (1, 1)
+            assert lib.cublasLtMatrixLayoutSetAttribute(layout, attr, REF(C.c_int(value)), SIZE(4)) == 0
+    if variant == "extended":
+        assert lib.cublasLtMatmulDescSetAttribute(desc, 2, REF(C.c_int(1)), SIZE(4)) == 0
+    result = (C.c_uint64 * 12)(*([0x5A] * 12))
+    count = C.c_int(99)
+    a, b, y = layouts
+    assert lib.cublasLtMatmulAlgoGetHeuristic(h, desc, a, b, y, y, None, 1, result, REF(count)) == 0
+    assert count.value == 1 and result[0] != 0 and result[8] == 0
+    value, written = C.c_uint(), SIZE()
+    assert lib.cublasLtMatmulAlgoConfigGetAttribute(result, 1, REF(value), SIZE(4), REF(written)) == 15
+    # Default simulated execution stays available without inventing a clear.
+    alpha, beta = C.c_float(1), C.c_float(0)
+    x, v, out, workspace = buffers
+    reset(workspace)
+    assert (
+        lib.cublasLtMatmul(
+            h, desc, REF(alpha), x, a, v, b, REF(beta), out, y, out, y, result, workspace, SIZE(4096), None
+        )
+        == 0
+    )
+    check(workspace, 0)
+    for layout in layouts:
+        assert lib.cublasLtMatrixLayoutDestroy(layout) == 0
+    assert lib.cublasLtMatmulDescDestroy(desc) == lib.cublasLtDestroy(h) == 0
 
 
 def test_heuristic_generated_budget_and_mask_contract(lib):
@@ -480,7 +522,9 @@ def test_heuristic_generated_budget_and_mask_contract(lib):
         mask = rng.randrange(8)
         budget = rng.choice([0, 3, 4, 256, 4096, 65536, 2**20, 2**24])
         for attr, value in [(1, C.c_uint64(budget)), (3, C.c_uint(mask))]:
-            assert lib.cublasLtMatmulPreferenceSetAttribute(pref, attr, REF(value), SIZE(C.sizeof(value))) == 0
+            assert (
+                lib.cublasLtMatmulPreferenceSetAttribute(pref, attr, REF(value), SIZE(C.sizeof(value))) == 0
+            )
         results = []
         for _repeat in range(2):
             result = (C.c_uint64 * 12)()

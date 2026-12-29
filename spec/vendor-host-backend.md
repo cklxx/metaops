@@ -17,7 +17,9 @@ Runtime callbacks retain `cudaMemsetAsync` API entries even when their length is
 
 ## Compatibility boundary
 
-This is an opt-in experimental backend. The compatibility gate accepts cuBLAS/cuBLASLt 12.6.4 and 13.1.1, cuDNN 9.24.0, x86-64 Linux, and SM 8.x device descriptions. CPU validation covers Ampere and Ada configurations. This is not physical-device execution or validation of numerical outputs and GPU timings.
+This is an opt-in experimental backend. Its SM/library gates only apply when
+that vendor library is explicitly enabled; default virtual H20/H100 operation
+remains available without these settings. The compatibility gate accepts cuBLAS/cuBLASLt 12.6.4 and 13.1.1, cuDNN 9.24.0, x86-64 Linux, and SM 8.x device descriptions. CPU validation covers Ampere and Ada configurations. This is not physical-device execution or validation of numerical outputs and GPU timings.
 
 The CUDA Runtime's private export tables are not a stable public ABI. They are isolated in `metaops_vendor_runtime.h`; the integrity hashing adaptation and its MIT notice are in `metaops_vendor_integrity.h` and `VENDOR-LICENSE.txt`. Future library versions require explicit ABI validation before extending the gate. Missing vendor symbols and unknown executed driver/export-table operations return errors instead of silently choosing the virtual planner. PTX JIT, cluster occupancy, GPU graphs, peer access, device-side execution, and context reset/destruction are outside this backend's supported contracts. Applications must not destroy modules while their functions are in use.
 
@@ -46,3 +48,8 @@ Module images are copied on registration, so callers can release the original bu
 Unknown driver probes retain an error-returning trampoline to support Runtime's eager API table initialization. Resolving such an entry does not establish that the operation is supported; invoking it returns an error in vendor/strict mode. PTX JIT, graph replay, cluster launch, peer execution and GPU-measured algorithm tuning remain outside the host backend. These limits apply to capabilities, not particular model names or tensor shapes.
 
 The successful matrix/convolution experiments do not cover every cuDNN operation graph. An independent pointwise ReLU graph returned no supported candidates after the library filtered its heuristics; diagnostics included unavailable JIT/linking/library-loading APIs and graph/layout support checks. Such graphs remain unsupported here. Do not infer full cuDNN graph coverage from convolution replay, or GPU correctness from successful CPU dispatch.
+
+The Lt-only configuration also serializes real Lt creation/destruction inside
+virtual cuBLAS handles. The x86-64 `dlsym` assembly entry starts with `endbr64`;
+AArch64 loader hooks export and resolve `GLIBC_2.17` as well as `GLIBC_2.34`.
+These loader aliases do not by themselves certify all dependencies on old glibc.

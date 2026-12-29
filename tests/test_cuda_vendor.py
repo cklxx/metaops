@@ -613,3 +613,94 @@ for handle in [h,C.c_void_p(0x12345678)]:
 """,
         tmp_path,
     )
+
+
+def test_lt_only_alias_lifecycle_is_serialized(shim, tmp_path):
+    source = tmp_path / "vendor.c"
+    source.write_text("""#include <stdlib.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include <stddef.h>
+static atomic_int active;
+size_t cublasLtGetVersion(void) {return 130101;}
+static int enter(void) {
+ if(atomic_fetch_add(&active,1)) {atomic_fetch_sub(&active,1);return 1;}
+ usleep(2000);return 0;
+}
+int cublasLtCreate(void **h) {
+ if(enter()) return 1;
+ *h=malloc(8);atomic_fetch_sub(&active,1);return *h?0:3;
+}
+int cublasLtDestroy(void *h) {
+ if(enter()) return 1;
+ free(h);atomic_fetch_sub(&active,1);return 0;
+}
+""")
+    vendor = tmp_path / "vendor.so"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(vendor)], check=True)
+    run(
+        shim,
+        """import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+l=C.CDLL(None); barrier=Barrier(8)
+def worker(i):
+ create,destroy=(l.cublasLtCreate,l.cublasLtDestroy) if i%2 else (l.cublasCreate_v2,l.cublasDestroy_v2)
+ for _ in range(12):
+  h=C.c_void_p();barrier.wait(timeout=10)
+  assert create(C.byref(h))==0
+  barrier.wait(timeout=10)
+  assert destroy(h)==0
+ return i
+with ThreadPoolExecutor(max_workers=8) as pool: assert list(pool.map(worker,range(8)))==list(range(8))
+""",
+        tmp_path,
+        METAOPS_CUBLASLT_LIBRARY=str(vendor),
+        METAOPS_CUBLAS_LIBRARY="",
+    )
+
+
+def test_loader_architecture_abi(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C, platform
+l=C.CDLL(None);p=C.c_void_p
+l.dlvsym.argtypes=[p,C.c_char_p,C.c_char_p];l.dlvsym.restype=p
+base=b'GLIBC_2.17' if platform.machine()=='aarch64' else b'GLIBC_2.2.5'
+for name in [b'dlopen',b'dlsym']:
+ old=l.dlvsym(None,name,base);new=l.dlvsym(None,name,b'GLIBC_2.34')
+ assert old and new
+ if name==b'dlopen':
+  open_lib=C.CFUNCTYPE(p,C.c_char_p,C.c_int)(old)
+  handle=open_lib(b'libcuda.so.1',2);assert handle
+ else:
+  lookup=C.CFUNCTYPE(p,p,C.c_char_p)(old)
+  assert lookup(handle,b'cuInit')
+  assert C.CFUNCTYPE(C.c_int,C.c_uint)(lookup(handle,b'cuInit'))(0)==0
+  if platform.machine()=='x86_64':assert C.string_at(old,4)==bytes.fromhex('f30f1efa')
+l.dlclose.argtypes=[p];assert l.dlclose(handle)==0
+""",
+        tmp_path,
+    )
+
+
+@pytest.mark.parametrize("profile", ["h20", "h100"])
+def test_sm9_default_mode_is_not_vendor_gated(shim, tmp_path, profile):
+    attributes = tmp_path / "sm9.txt"
+    attributes.write_text("75 9\n76 0\n")
+    run(
+        shim,
+        """import ctypes as C
+l=C.CDLL(None);h=C.c_void_p();major=C.c_int()
+assert l.cuDeviceGetAttribute(C.byref(major),75,0)==0 and major.value==9
+for create,destroy in [(l.cublasCreate_v2,l.cublasDestroy_v2),(l.cublasLtCreate,l.cublasLtDestroy)]:
+ assert create(C.byref(h))==0 and h.value
+ assert destroy(h)==0
+""",
+        tmp_path,
+        METAOPS_CUDA_PROFILE=profile,
+        METAOPS_CUDA_DEVICE_ATTRIBUTES=str(attributes),
+        METAOPS_CUBLAS_LIBRARY="",
+        METAOPS_CUBLASLT_LIBRARY="",
+        METAOPS_CUDNN_LIBRARY="",
+    )

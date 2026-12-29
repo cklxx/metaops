@@ -250,7 +250,7 @@ typedef struct {
     WorkspacePlan plan;
 } MetaLtAlgo;
 
-enum { METAOPS_LT_ALGO = 0x4d4c5401 };
+enum { METAOPS_LT_ALGO = 0x4d4c5401, METAOPS_LT_FALLBACK = 0x4d4c5402 };
 
 static int lt_read_plan(const void *algo, WorkspacePlan *plan) {
     MetaLtAlgo record;

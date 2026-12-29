@@ -50,6 +50,9 @@ static pthread_once_t g_dlsym_once = PTHREAD_ONCE_INIT;
 static __attribute__((used)) void *(*g_real_dlsym)(void *, const char *);
 static void init_real_dlsym(void) {
     g_real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+#if defined(__aarch64__)
+    if (!g_real_dlsym) g_real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+#endif
     if (!g_real_dlsym) g_real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
 }
 static void *metaops_real_dlsym(void *handle, const char *name) {
@@ -2087,7 +2090,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasCreate_v2,
     if (g_vendor_lt) {
         int enabled;
         int (*create)(void **) = metaops_vendor_symbol("cublasLtCreate", &enabled);
+        int locked = metaops_vendor_lifecycle_enter("cublasLtCreate");
         int rc = create ? create(&h->vendor_lt) : 7;
+        metaops_vendor_lifecycle_leave(locked);
         if (rc) { free(h); return rc; }
     }
     pthread_mutex_lock(&g_blas_handles_mu);
@@ -2112,7 +2117,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDestroy_v2,
     if (h->vendor_lt) {
         int enabled;
         int (*destroy)(void *) = metaops_vendor_symbol("cublasLtDestroy", &enabled);
+        int locked = metaops_vendor_lifecycle_enter("cublasLtDestroy");
         rc = destroy ? destroy(h->vendor_lt) : 7;
+        metaops_vendor_lifecycle_leave(locked);
     }
     free(h);
     return rc;
@@ -2363,11 +2370,19 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoGetHeuristic,
                                               void *heuristicResultsArray, int *returnAlgoCount), (vendor_lt_handle(lightHandle), opDesc, Adesc, Bdesc, Cdesc, Ddesc, pref, requestedAlgoCount, heuristicResultsArray, returnAlgoCount)) {
     if (returnAlgoCount) *returnAlgoCount = 0;
     if (requestedAlgoCount <= 0 || !heuristicResultsArray || !returnAlgoCount) return 7;
-    /* CUDA 12/13 cublasLtMatmulHeuristicResult_t. Do not report a successful
-     * candidate when geometry or virtual resources prevent constructing one. */
+    /* CUDA 12/13 cublasLtMatmulHeuristicResult_t. Geometry outside the virtual
+     * planner gets an explicit simulation-only candidate: some framework paths
+     * require a candidate even when the status is success. Its separate tag
+     * prevents interpreting it as a workspace plan or a vendor algorithm. */
     memset(heuristicResultsArray, 0, 96);
     WorkspaceGemm g;
-    if (!lightHandle || !lt_geometry(opDesc, Adesc, Bdesc, Cdesc, Ddesc, &g)) return 15;
+    if (!lightHandle) return 15;
+    if (!lt_geometry(opDesc, Adesc, Bdesc, Cdesc, Ddesc, &g)) {
+        MetaLtAlgo fallback = {.tag = METAOPS_LT_FALLBACK};
+        memcpy(heuristicResultsArray, &fallback, sizeof(fallback));
+        *returnAlgoCount = 1;
+        return 0;
+    }
     const MetaLtPreference *p = pref;
     size_t budget = p ? p->max_workspace : 0;
     MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
@@ -3900,6 +3915,10 @@ static pthread_once_t g_loader_once = PTHREAD_ONCE_INIT;
 static void init_real_dlopen(void) {
     if (!g_real_dlopen) {
         g_real_dlopen = (metaops_dlopen_fn_t)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
+#if defined(__aarch64__)
+        if (!g_real_dlopen)
+            g_real_dlopen = (metaops_dlopen_fn_t)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");
+#endif
         if (!g_real_dlopen) {
             g_real_dlopen = (metaops_dlopen_fn_t)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");
         }
@@ -3979,6 +3998,7 @@ __asm__(".text\n"
         ".globl metaops_dlsym_entry\n"
         ".type metaops_dlsym_entry,@function\n"
         "metaops_dlsym_entry:\n"
+        "endbr64\n"
         "test %rdi, %rdi\n"
         "je 1f\n"
         "cmp $-1, %rdi\n"
@@ -4014,6 +4034,9 @@ __asm__(".text\n"
 #else
 void *metaops_dlsym_entry(void *handle, const char *name) { return metaops_public_dlsym(handle, name); }
 #endif
+#if defined(__aarch64__)
+__asm__(".symver metaops_dlsym_entry, dlsym@GLIBC_2.17");
+#endif
 __asm__(".symver metaops_dlsym_entry, dlsym@GLIBC_2.2.5");
 __asm__(".symver metaops_dlsym_entry, dlsym@@GLIBC_2.34");
 
@@ -4046,6 +4069,9 @@ void *metaops_dlopen_234(const char *filename, int flags) {
     return metaops_dlopen_impl(filename, flags);
 }
 
+#if defined(__aarch64__)
+__asm__(".symver metaops_dlopen_225, dlopen@GLIBC_2.17");
+#endif
 __asm__(".symver metaops_dlopen_225, dlopen@GLIBC_2.2.5");
 __asm__(".symver metaops_dlopen_234, dlopen@@GLIBC_2.34");
 
