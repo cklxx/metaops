@@ -19,14 +19,19 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux ELF interposer")
 
 
+def entry_names(source):
+    entries = re.findall(r"^METAOPS_API\([^,]+,\s*(\w+)", source, re.MULTILINE)
+    entries += re.findall(r"^METAOPS_API_STRING\(\s*(\w+)", source, re.MULTILINE)
+    return set(entries)
+
+
 def test_public_entry_inventory():
     source = (ROOT / "src/metaops/csrc/metaops_cuda.c").read_text()
     assert not re.search(
         r"^(?:cudaError_t|CUresult|const char \*)\s*(?:cuda\w+|cu[A-Z]\w*)\s*\(", source, re.MULTILINE
     )
-    entries = re.findall(r"^METAOPS_API\([^,]+,\s*(\w+)", source, re.MULTILINE)
-    entries += re.findall(r"^METAOPS_API_STRING\(\s*(\w+)", source, re.MULTILINE)
-    assert len(set(entries)) == 137
+    entries = entry_names(source)
+    assert len(entries) == 137
     assert len({n for n in entries if n.startswith("cuda")}) == 82
 
 
@@ -106,7 +111,9 @@ def test_real_nsys_all_entries_ranges_and_returns(tmp_path):
     exports = {
         n for n in exports if re.fullmatch(r"cuda[A-Z]\w*|cu[A-Z]\w*", n) and not n.startswith("cuFile")
     }
-    assert len(exports) == 137
+    expected_exports = entry_names((ROOT / "src/metaops/csrc/metaops_cuda.c").read_text())
+    expected_exports |= entry_names((ROOT / "src/metaops/csrc/metaops_vendor_driver.h").read_text())
+    assert exports == expected_exports
     profile = parse_nsys_sqlite(str(prefix) + ".sqlite")
     expected = Counter(n.split(":")[1] for thread in threads for n in thread["expected"])
     assert profile.api_counts == expected
@@ -137,8 +144,8 @@ def test_real_nsys_all_entries_ranges_and_returns(tmp_path):
         assert names == thread["expected"]
         assert {n.split(":")[1] for n in names} == exports
         assert len(returns) == len(names)
-        assert returns.count((2, 1)) == 3
-        assert returns.count((2, 801)) == 1
+        assert returns.count((2, 1)) == thread["invalid_returns"]
+        assert returns.count((2, 801)) == thread["unsupported_returns"]
         assert sum(c == 3 for c, _ in returns) == 2
 
 

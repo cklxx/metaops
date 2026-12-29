@@ -73,6 +73,10 @@ GLIBC_2.34 {
 METAOPS_CUDA_1.0 {
     global:
         cuInit;
+        cuLibrary*;
+        cuKernel*;
+        cuLink*;
+        cuThread*;
         cuDriverGetVersion;
         cuDevice*;
         cuCtx*;

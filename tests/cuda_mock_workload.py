@@ -2,8 +2,10 @@
 
 import ctypes as C
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 
 class Dim3(C.Structure):
@@ -14,6 +16,7 @@ def workload(barrier):
     runtime = C.CDLL("libcudart.so.12", use_errno=True)
     driver = C.CDLL("libcuda.so.1", use_errno=True)
     expected = []
+    statuses = []
     # Scratch outputs are per-thread. Events and stream handles used here may be
     # NULL; allocated memory, modules and graphs have paired destruction calls.
     integer, wide, size = C.c_int(), C.c_uint64(), C.c_size_t()
@@ -34,6 +37,7 @@ def workload(barrier):
             function.restype = C.c_char_p
         value = function(*args)
         assert value == result, (name, value, result)
+        statuses.append(value)
 
     def callback(stream, error, data):
         call("cuCtxSynchronize")
@@ -201,7 +205,39 @@ def workload(barrier):
     for _ in range(2):
         call("cudaPeekAtLastError")
         call("cuCtxSynchronize")
-    return {"tid": threading.get_native_id(), "expected": expected}
+    # New optional backend exports must also carry entry/return ranges. Invalid
+    # arguments exercise their public boundary without requiring a vendor binary.
+    source = (Path(__file__).parents[1] / "src/metaops/csrc/metaops_vendor_driver.h").read_text()
+    extensions = re.findall(r"^METAOPS_API\([^,]+,\s*(\w+)", source, re.MULTILINE)
+    invalid = {
+        "cuKernelGetFunction",
+        "cuKernelGetLibrary",
+        "cuLibraryLoadData",
+        "cuModuleGetGlobal_v2",
+        "cuCtxGetLimit",
+    }
+    for name in extensions:
+        if name in ("cuCtxPopCurrent", "cuCtxPopCurrent_v2", "cuCtxPushCurrent", "cuCtxPushCurrent_v2"):
+            call(name, None, result=201)
+        elif name == "cuLibraryGetKernel":
+            call(name, ref(pointer), None, b"synthetic")
+        elif name == "cuKernelGetAttribute":
+            call(name, ref(integer), 0, None, 0)
+        elif name == "cuModuleLoadFatBinary":
+            call(name, ref(pointer), None)
+            call("cuModuleUnload", pointer)
+        elif name in invalid:
+            call(name, *([None] * 8), result=1)
+        elif name in ("cuLibraryUnload", "cuKernelSetAttribute", "cuMemsetD8Async"):
+            call(name, *([None] * 8))
+        else:
+            call(name, *([None] * 8), result=801)
+    return {
+        "tid": threading.get_native_id(),
+        "expected": expected,
+        "invalid_returns": statuses.count(1),
+        "unsupported_returns": statuses.count(801),
+    }
 
 
 if __name__ == "__main__":

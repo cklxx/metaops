@@ -17,6 +17,22 @@
     METAOPS_TRACE_ENTRY(ret, name, domain, signature, arguments, 0)
 #define METAOPS_API_STRING(name, domain, signature, arguments) \
     METAOPS_TRACE_ENTRY(const char *, name, domain, signature, arguments, 1)
+static void *metaops_vendor_symbol(const char *name, int *enabled);
+static void metaops_vendor_completed(const char *name, int status);
 #define METAOPS_LIBRARY(ret, name, signature, arguments) \
-    METAOPS_TRACE_ENTRY(ret, name, 3, signature, arguments, 0)
+    static ret metaops_impl_##name signature; \
+    ret name signature { \
+        int enabled = 0; \
+        void *symbol = metaops_vendor_symbol(#name, &enabled); \
+        MetaOpsRange range = metaops_nvtx_enter(#name, 3); \
+        ret result; \
+        if (enabled) { \
+            ret (*vendor) signature = (ret (*) signature)symbol; \
+            result = vendor ? vendor arguments : (ret)7; \
+            metaops_vendor_completed(#name, (int)result); \
+        } else result = metaops_impl_##name arguments; \
+        metaops_nvtx_exit(3, range, (int64_t)(intptr_t)result, 0); \
+        return result; \
+    } \
+    static ret metaops_impl_##name signature
 #endif
