@@ -72,10 +72,24 @@ def child_contract(image):
     assert lib.cuModuleGetFunction(ref(again), module, b"synthetic") == 0
     assert function.value == again.value
     value = C.c_int()
-    for attr, expected in [(0, 256), (1, 1024), (4, 40), (6, 80)]:
+    for attr, expected in [(0, 256), (1, 1024), (4, 40), (6, 80), (7, 0), (9, -1), (10, 0), (15, 0)]:
         assert lib.cuFuncGetAttribute(ref(value), attr, function) == 0
         assert value.value == expected
-    assert lib.cuFuncGetAttribute(ref(value), 999, function) == 801
+    assert lib.cuFuncGetAttribute(ref(value), 16, function) == 1
+    assert lib.cuFuncGetAttribute(ref(value), 999, function) == 1
+    assert lib.cuFuncSetAttribute(function, 9, 75) == 0
+    assert lib.cuFuncGetAttribute(ref(value), 9, function) == 0 and value.value == 75
+    assert lib.cuFuncSetAttribute(function, 9, -1) == 0
+    assert lib.cuFuncSetAttribute(function, 9, 101) == 1
+    assert lib.cuFuncSetAttribute(function, 8, -1) == 1
+    device_limit = C.c_int()
+    assert lib.cuDeviceGetAttribute(ref(device_limit), 8, 0) == 0
+    assert lib.cuFuncGetAttribute(ref(value), 8, function) == 0
+    assert value.value == max(0, device_limit.value - 1024)
+    assert lib.cuDeviceGetAttribute(ref(device_limit), 97, 0) == 0
+    assert lib.cuFuncSetAttribute(function, 8, device_limit.value - 1024) == 0
+    assert lib.cuFuncGetAttribute(ref(value), 8, function) == 0
+    assert value.value == device_limit.value - 1024
     assert lib.cuModuleGetFunction(ref(again), module, b"missing") == 500
     address, size = C.c_uint64(), C.c_size_t()
     assert lib.cuModuleGetGlobal_v2(ref(address), ref(size), module, b"answer") == 0
@@ -84,6 +98,7 @@ def child_contract(image):
     assert lib.cuModuleGetGlobal_v2(ref(address), ref(size), module, b"answer") == 0
     assert address.value == saved
     assert lib.cuModuleGetGlobal_v2(ref(address), ref(size), module, b"absent") == 500
+
     class LaunchConfig(C.Structure):
         _fields_ = [(name, C.c_uint) for name in ("gx", "gy", "gz", "bx", "by", "bz", "shared")]
         _fields_ += [("stream", ptr), ("attributes", ptr), ("count", C.c_uint)]
@@ -200,4 +215,85 @@ def test_missing_vendor_fails_without_fallback(shim, tmp_path):
         "import ctypes as C; p=C.c_void_p(); assert C.CDLL(None).cublasLtCreate(C.byref(p))==7",
         tmp_path,
         METAOPS_CUBLASLT_LIBRARY=str(tmp_path / "absent.so"),
+    )
+
+
+def test_driver_event_stream_and_host_memory(shim, tmp_path):
+    run(
+        shim,
+        """import ctypes as C
+lib=C.CDLL(None); ref=C.byref; ptr=C.c_void_p
+stream, event, host, device = ptr(), ptr(), ptr(), ptr()
+assert lib.cuStreamCreate(None,0)==1
+assert lib.cuStreamCreate(ref(stream),2)==1
+assert lib.cuStreamCreate(ref(stream),1)==0 and stream.value
+assert lib.cuEventCreate(None,0)==1
+assert lib.cuEventCreate(ref(event),4)==1
+assert lib.cuEventCreate(ref(event),2)==0 and event.value
+assert lib.cuEventRecord(event,stream)==0
+assert lib.cuEventQuery(event)==0
+assert lib.cuStreamWaitEvent(stream,event,0)==0
+assert lib.cuEventSynchronize(event)==0
+assert lib.cuStreamSynchronize(stream)==0
+assert lib.cuEventElapsedTime(ref(C.c_float()),event,event)==801
+assert lib.cuEventDestroy_v2(event)==0
+assert lib.cuStreamDestroy_v2(stream)==0
+assert lib.cuEventRecord(None,None)==400
+assert lib.cuStreamDestroy_v2(None)==400
+assert lib.cuMemHostAlloc(ref(host),C.c_size_t(64),2)==0
+assert lib.cuMemHostGetDevicePointer_v2(ref(device),host,0)==0
+assert device.value==host.value
+C.c_uint32.from_address(host.value).value=123456
+out=C.c_uint32()
+assert lib.cuMemcpyDtoH_v2(ref(out),device,C.c_size_t(4))==0 and out.value==123456
+assert lib.cuMemFreeHost(host)==0
+assert lib.cuMemHostGetDevicePointer_v2(ref(device),host,0)==1
+assert lib.cuMemFreeHost(host)==1
+assert lib.cuMemHostAlloc(None,C.c_size_t(64),0)==1
+""",
+        tmp_path,
+        METAOPS_CUBLAS_LIBRARY="/unused/vendor.so",
+    )
+
+
+@pytest.mark.parametrize("family", ["blas", "dnn"])
+@pytest.mark.parametrize("valid_version", [True, False])
+def test_additional_vendor_routing(shim, tmp_path, family, valid_version):
+    source = tmp_path / "vendor.c"
+    if family == "blas":
+        version = "13,1,1" if valid_version else "99,0,0"
+        source.write_text(f"""#include <stdlib.h>
+int cublasGetProperty(int p,int *out) {{ int v[3]={{{version}}}; *out=v[p]; return 0; }}
+int cublasCreate_v2(void **p) {{ *p=malloc(8); return 0; }}
+int cublasDestroy_v2(void *p) {{ free(p); return 0; }}
+""")
+        variable, create, destroy, failure = (
+            "METAOPS_CUBLAS_LIBRARY",
+            "cublasCreate_v2",
+            "cublasDestroy_v2",
+            7,
+        )
+    else:
+        version = 92400 if valid_version else 99900
+        source.write_text(f"""#include <stdlib.h>
+#include <stddef.h>
+size_t cudnnGetVersion(void) {{ return {version}; }}
+int cudnnCreate(void **p) {{ *p=malloc(8); return 0; }}
+int cudnnDestroy(void *p) {{ free(p); return 0; }}
+""")
+        variable, create, destroy, failure = "METAOPS_CUDNN_LIBRARY", "cudnnCreate", "cudnnDestroy", 3000
+    vendor = tmp_path / "vendor.so"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(vendor)], check=True)
+    code = f"import ctypes as C; l=C.CDLL(None); p=C.c_void_p(); assert l.{create}(C.byref(p))=={0 if valid_version else failure}"
+    if valid_version:
+        code += f"; assert p.value; assert l.{destroy}(p)==0"
+        if family == "dnn":
+            code += "; assert l.cudnnBackendCreateDescriptor(17,C.byref(C.c_void_p()))==3000"
+    run(shim, code, tmp_path, **{variable: str(vendor)})
+    # Passing the interposer itself must fail without recursing in the version check.
+    run(
+        shim,
+        f"import ctypes as C; p=C.c_void_p(); assert C.CDLL(None).{create}(C.byref(p))=={failure}",
+        tmp_path,
+        **{variable: str(shim)},
     )

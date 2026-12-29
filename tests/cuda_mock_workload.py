@@ -215,6 +215,11 @@ def workload(barrier):
         "cuLibraryLoadData",
         "cuModuleGetGlobal_v2",
         "cuCtxGetLimit",
+        "cuEventCreate",
+        "cuStreamCreate",
+        "cuMemHostAlloc",
+        "cuMemFreeHost",
+        "cuMemHostGetDevicePointer_v2",
     }
     for name in extensions:
         if name in ("cuCtxPopCurrent", "cuCtxPopCurrent_v2", "cuCtxPushCurrent", "cuCtxPushCurrent_v2"):
@@ -226,6 +231,17 @@ def workload(barrier):
         elif name == "cuModuleLoadFatBinary":
             call(name, ref(pointer), None)
             call("cuModuleUnload", pointer)
+        elif name in (
+            "cuEventDestroy_v2",
+            "cuEventQuery",
+            "cuEventRecord",
+            "cuEventSynchronize",
+            "cuStreamDestroy_v2",
+            "cuStreamWaitEvent",
+        ):
+            call(name, *([None] * 8), result=400)
+        elif name in ("cuStreamSynchronize", "cuMemcpyDtoH_v2", "cuMemcpyHtoD_v2"):
+            call(name, *([None] * 8))
         elif name in invalid:
             call(name, *([None] * 8), result=1)
         elif name in ("cuLibraryUnload", "cuKernelSetAttribute", "cuMemsetD8Async"):

@@ -115,7 +115,7 @@ nsys profile -t nvtx env METAOPS_CUDA_NVTX=1 LD_PRELOAD="$PWD/build/libmetaops_c
 metaops 根据矩阵乘和卷积的参数、工作区容量及模拟设备自动选择执行方案。
 需要串行归约时，按输出分块数清零信号量。新 shape 无需提供配置文件。
 实际厂商库的算法选择可能不同。详见[工作区初始化与支持范围](spec/library-workspace.md)。
-需要运行真实 cuBLASLt 的主机选核逻辑时，可显式设置 `METAOPS_CUBLASLT_LIBRARY`。
+需要运行真实库的主机选核逻辑时，可显式设置 `METAOPS_CUBLASLT_LIBRARY`、`METAOPS_CUBLAS_LIBRARY` 和 `METAOPS_CUDNN_LIBRARY`。
 该可选后端在纯 CPU 节点保留库内工作区初始化和内核启动结构，详见[用法与兼容边界](spec/vendor-host-backend.md)。
 
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时

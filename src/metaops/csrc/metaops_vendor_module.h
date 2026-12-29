@@ -24,8 +24,8 @@ typedef struct {
 struct VendorFunction {
     VendorModule *module;
     char *name;
-    int regs, shared, maxthreads, binary;
-    atomic_int dynamic_limit;
+    int regs, shared, maxthreads, binary, cache_ca;
+    atomic_int dynamic_limit, carveout;
     VendorFunction *next;
 };
 
@@ -229,7 +229,7 @@ static int vendor_get_function(void **out, void *mod, const char *name) {
         if (strings->sh_offset > image->size || strings->sh_size > image->size - strings->sh_offset)
             continue;
         const char *names = (const void *)(image->data + strings->sh_offset);
-        int regs = -1, shared = 0, maxthreads = 1024;
+        int regs = -1, shared = 0, maxthreads = 1024, cache_ca = 0;
         for (unsigned i = 0; i < h->e_shnum; ++i) {
             const Elf64_Shdr *sec = &sections[i];
             if (sec->sh_name >= strings->sh_size)
@@ -246,6 +246,8 @@ static int vendor_get_function(void **out, void *mod, const char *name) {
                 const unsigned char *p = image->data + sec->sh_offset, *end = p + sec->sh_size;
                 while (p + 4 <= end) {
                     unsigned format = p[0], attr = p[1];
+                    if (attr == 0x21 && format == 1)
+                        cache_ca = 1;
                     uint16_t len;
                     memcpy(&len, p + 2, 2);
                     if (format == 4) {
@@ -279,7 +281,10 @@ static int vendor_get_function(void **out, void *mod, const char *name) {
             fn->shared = shared;
             fn->maxthreads = maxthreads;
             fn->binary = h->e_flags & 255;
-            fn->dynamic_limit = query_device_attr(97, t_current_device) - shared;
+            fn->cache_ca = cache_ca;
+            fn->carveout = -1; /* CU_SHAREDMEM_CARVEOUT_DEFAULT */
+            int default_dynamic = query_device_attr(8, t_current_device) - shared;
+            fn->dynamic_limit = default_dynamic > 0 ? default_dynamic : 0;
             fn->next = module->functions;
             module->functions = fn;
             register_kernel_name(fn, name);
@@ -383,27 +388,48 @@ static int vendor_function_attr(int *out, int attr, void *func) {
     case 6:
         *out = f->binary;
         break;
+    case 7:
+        *out = f->cache_ca;
+        break;
     case 8:
         *out = f->dynamic_limit;
         break;
+    case 9:
+        *out = f->carveout;
+        break;
+    case 10:
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+    case 15:
+        /* The supported SM 8.x architecture has no thread-block clusters. */
+        if (f->binary >= 90)
+            return 801;
+        *out = 0;
+        break;
     default:
-        return 801;
+        return 1; /* CUDA_ERROR_INVALID_VALUE for an unknown attribute enum. */
     }
     return 0;
 }
 
 static int vendor_function_set(void *func, int attr, int value) {
-    if (!func || value < 0)
+    if (!func)
         return 1;
     VendorFunction *f = func;
     if (attr == 8) {
-        if (value > query_device_attr(97, t_current_device) - f->shared)
+        if (value < 0 || value > query_device_attr(97, t_current_device) - f->shared)
             return 1;
         f->dynamic_limit = value;
         return 0;
     }
-    if (attr == 9 && value <= 100)
+    if (attr == 9) {
+        if (value < -1 || value > 100)
+            return 1;
+        f->carveout = value;
         return 0; /* preferred shared memory carveout hint */
+    }
     return 801;
 }
 static int vendor_occupancy(int *out, void *func, int threads, size_t dynamic) {

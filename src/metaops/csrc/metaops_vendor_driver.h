@@ -115,12 +115,25 @@ METAOPS_API(CUresult, cuCtxDisablePeerAccess, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuCtxEnablePeerAccess, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuDeviceCanAccessPeer, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuDevicePrimaryCtxReset, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuEventCreate, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuEventDestroy_v2, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuEventCreate, 1, (void **event, unsigned flags), (event, flags)) {
+    if (!event || (flags & ~7u) || ((flags & 4u) && !(flags & 2u)))
+        return 1;
+    int rc = metaops_impl_cudaEventCreateWithFlags((cudaEvent_t *)event, flags);
+    return rc ? rc : (*event ? 0 : 2);
+}
+METAOPS_API(CUresult, cuEventDestroy_v2, 1, (void *event), (event)) {
+    return event ? metaops_impl_cudaEventDestroy(event) : 400;
+}
 METAOPS_API(CUresult, cuEventElapsedTime, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuEventQuery, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuEventRecord, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuEventSynchronize, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuEventQuery, 1, (void *event), (event)) {
+    return event ? metaops_impl_cudaEventQuery(event) : 400;
+}
+METAOPS_API(CUresult, cuEventRecord, 1, (void *event, void *stream), (event, stream)) {
+    return event ? metaops_impl_cudaEventRecord(event, stream) : 400;
+}
+METAOPS_API(CUresult, cuEventSynchronize, 1, (void *event), (event)) {
+    return event ? metaops_impl_cudaEventSynchronize(event) : 400;
+}
 METAOPS_API(CUresult, cuGraphDestroy, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuGraphExecDestroy, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuGraphExecKernelNodeSetParams, 1, (void), ()) { return 801; }
@@ -139,8 +152,13 @@ METAOPS_API(CUresult, cuMemcpy, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuMemcpy2DAsync_v2, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuMemcpyAsync, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuMemcpyDtoDAsync_v2, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuMemcpyDtoH_v2, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuMemcpyHtoD_v2, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuMemcpyDtoH_v2, 1, (void *dst, CUdeviceptr src, size_t bytes), (dst, src, bytes)) {
+    return metaops_impl_cudaMemcpy(dst, (const void *)(uintptr_t)src, bytes, 2);
+}
+METAOPS_API(CUresult, cuMemcpyHtoD_v2, 1, (CUdeviceptr dst, const void *src, size_t bytes),
+            (dst, src, bytes)) {
+    return metaops_impl_cudaMemcpy((void *)(uintptr_t)dst, src, bytes, 1);
+}
 METAOPS_API(CUresult, cuMemsetD8_v2, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuModuleGetGlobal_v2, 1,
             (CUdeviceptr * out, size_t *bytes, void *module, const char *name), (out, bytes, module, name)) {
@@ -152,16 +170,69 @@ METAOPS_API(CUresult, cuModuleLoadFatBinary, 1, (void **module, const void *imag
 METAOPS_API(CUresult, cuPointerGetAttributes, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuStreamBatchMemOp, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuStreamBeginCapture_v2, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuStreamCreate, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuStreamDestroy_v2, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuStreamCreate, 1, (void **stream, unsigned flags), (stream, flags)) {
+    if (!stream || (flags & ~1u))
+        return 1;
+    int rc = metaops_impl_cudaStreamCreateWithFlags(stream, flags);
+    return rc ? rc : (*stream ? 0 : 2);
+}
+METAOPS_API(CUresult, cuStreamDestroy_v2, 1, (void *stream), (stream)) {
+    return (uintptr_t)stream > 2 ? metaops_impl_cudaStreamDestroy(stream) : 400;
+}
 METAOPS_API(CUresult, cuStreamEndCapture, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuStreamGetCaptureInfo_v2, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuStreamIsCapturing, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuStreamSynchronize, 1, (void), ()) { return 801; }
-METAOPS_API(CUresult, cuStreamWaitEvent, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuStreamSynchronize, 1, (void *stream), (stream)) {
+    return metaops_impl_cudaStreamSynchronize(stream);
+}
+METAOPS_API(CUresult, cuStreamWaitEvent, 1, (void *stream, void *event, unsigned flags),
+            (stream, event, flags)) {
+    if (flags)
+        return 1; /* external-event graph flags require graph support */
+    return event ? metaops_impl_cudaStreamWaitEvent(stream, event, flags) : 400;
+}
 METAOPS_API(CUresult, cuStreamWaitValue32, 1, (void), ()) { return 801; }
 METAOPS_API(CUresult, cuThreadExchangeStreamCaptureMode, 1, (void), ()) { return 801; }
+METAOPS_API(CUresult, cuMemHostAlloc, 1, (void **out, size_t bytes, unsigned flags), (out, bytes, flags)) {
+    if (!bytes || (flags & ~7u))
+        return 1;
+    return metaops_impl_cudaHostAlloc(out, bytes, flags);
+}
+METAOPS_API(CUresult, cuMemFreeHost, 1, (void *ptr), (ptr)) {
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *allocation = find_alloc_containing_locked(ptr);
+    int valid = allocation && allocation->is_host && allocation->ptr == ptr;
+    pthread_mutex_unlock(&g_state_mu);
+    return valid ? metaops_impl_cudaFreeHost(ptr) : 1;
+}
+METAOPS_API(CUresult, cuMemHostGetDevicePointer_v2, 1, (CUdeviceptr * out, void *ptr, unsigned flags),
+            (out, ptr, flags)) {
+    if (!out || !ptr || flags)
+        return 1;
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *allocation = find_alloc_containing_locked(ptr);
+    int valid = allocation && allocation->is_host;
+    pthread_mutex_unlock(&g_state_mu);
+    if (!valid)
+        return 1;
+    *out = (uintptr_t)ptr;
+    return 0;
+}
 static void *vendor_driver_symbol(const char *name) {
+    if (!strcmp(name, "cuMemHostAlloc"))
+        return (void *)cuMemHostAlloc;
+    if (!strcmp(name, "cuMemFreeHost"))
+        return (void *)cuMemFreeHost;
+    if (!strcmp(name, "cuMemHostGetDevicePointer"))
+        return (void *)cuMemHostGetDevicePointer_v2;
+    if (!strcmp(name, "cuStreamDestroy"))
+        return (void *)cuStreamDestroy_v2;
+    if (!strcmp(name, "cuEventDestroy"))
+        return (void *)cuEventDestroy_v2;
+    if (!strcmp(name, "cuMemcpyHtoD"))
+        return (void *)cuMemcpyHtoD_v2;
+    if (!strcmp(name, "cuMemcpyDtoH"))
+        return (void *)cuMemcpyDtoH_v2;
     if (!strcmp(name, "cuCtxGetLimit"))
         return (void *)cuCtxGetLimit;
     if (!strcmp(name, "cuCtxPopCurrent"))

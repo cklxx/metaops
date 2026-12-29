@@ -91,6 +91,7 @@ static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static HwSpec g_hw;
 static int g_num_gpus = 8;
 static int g_vendor_lt;
+static int g_vendor_blas, g_vendor_dnn, g_vendor_driver;
 static size_t g_small_limit = 4ULL * 1024ULL * 1024ULL;
 static size_t g_ctrl_copy_limit = 64ULL * 1024ULL * 1024ULL;
 static size_t g_ring_bytes = 16ULL * 1024ULL * 1024ULL;
@@ -265,6 +266,11 @@ static void metaops_dump_api_log(void) {
 static void init_interposer(void) {
     const char *vendor = getenv("METAOPS_CUBLASLT_LIBRARY");
     g_vendor_lt = vendor && *vendor;
+    const char *blas = getenv("METAOPS_CUBLAS_LIBRARY");
+    const char *dnn = getenv("METAOPS_CUDNN_LIBRARY");
+    g_vendor_blas = blas && *blas;
+    g_vendor_dnn = dnn && *dnn;
+    g_vendor_driver = g_vendor_lt || g_vendor_blas || g_vendor_dnn;
     g_hw = HW_H20;
     const char *prof = getenv("METAOPS_CUDA_PROFILE");
     if (prof) {
@@ -1472,7 +1478,7 @@ METAOPS_API(CUresult, cuGetExportTable, 1,
     (const void **table, const void *uuid), (table, uuid)) {
     ensure_init();
     if (!table || !uuid) return 1;
-    if (g_vendor_lt) return vendor_export(table, uuid);
+    if (g_vendor_driver) return vendor_export(table, uuid);
     *table = NULL;
     return 801; /* CUDA_ERROR_NOT_SUPPORTED: never return a bogus success table. */
 }
@@ -1622,20 +1628,20 @@ METAOPS_API(CUresult, cuModuleLoad, 1,
     (void **module, const char *fname), (module, fname)) {
     (void)fname;
     ensure_init();
-    if (g_vendor_lt) return 801; /* File loading/PTX JIT is not implemented. */
+    if (g_vendor_driver) return 801; /* File loading/PTX JIT is not implemented. */
     if (module) *module = malloc(8);
     return 0;
 }
 METAOPS_API(CUresult, cuModuleLoadData, 1,
-    (void **module, const void *image), (module, image)) { ensure_init(); if (g_vendor_lt) return vendor_load_image(module, image);
+    (void **module, const void *image), (module, image)) { ensure_init(); if (g_vendor_driver) return vendor_load_image(module, image);
     (void)image; if (module) *module = malloc(8); return 0; }
 METAOPS_API(CUresult, cuModuleLoadDataEx, 1,
     (void **module, const void *image, unsigned int n, void *opts, void **vals), (module, image, n, opts, vals)) { (void)n; (void)opts; (void)vals; return metaops_impl_cuModuleLoadData(module, image); }
 METAOPS_API(CUresult, cuModuleUnload, 1,
-    (void *hmod), (hmod)) { if (g_vendor_lt) vendor_unload_image(hmod); else free(hmod); return 0; }
+    (void *hmod), (hmod)) { if (g_vendor_driver) vendor_unload_image(hmod); else free(hmod); return 0; }
 METAOPS_API(CUresult, cuModuleGetFunction, 1,
     (void **hfunc, void *hmod, const char *name), (hfunc, hmod, name)) {
-    if (g_vendor_lt) return vendor_get_function(hfunc, hmod, name);
+    if (g_vendor_driver) return vendor_get_function(hfunc, hmod, name);
     (void)hmod;
     void *fn = calloc(1, 8);
     if (fn && name) register_kernel_name(fn, name);
@@ -1644,7 +1650,7 @@ METAOPS_API(CUresult, cuModuleGetFunction, 1,
 }
 METAOPS_API(CUresult, cuFuncGetAttribute, 1,
     (int *pi, int attrib, void *hfunc), (pi, attrib, hfunc)) {
-    if (g_vendor_lt) return vendor_function_attr(pi, attrib, hfunc);
+    if (g_vendor_driver) return vendor_function_attr(pi, attrib, hfunc);
     (void)hfunc;
     if (!pi) return 1;
     switch (attrib) {
@@ -1661,19 +1667,19 @@ METAOPS_API(CUresult, cuFuncGetAttribute, 1,
     return 0;
 }
 METAOPS_API(CUresult, cuFuncSetAttribute, 1,
-    (void *hfunc, int attrib, int value), (hfunc, attrib, value)) { if (g_vendor_lt) return vendor_function_set(hfunc, attrib, value); (void)hfunc; (void)attrib; (void)value; return 0; }
+    (void *hfunc, int attrib, int value), (hfunc, attrib, value)) { if (g_vendor_driver) return vendor_function_set(hfunc, attrib, value); (void)hfunc; (void)attrib; (void)value; return 0; }
 METAOPS_API(CUresult, cuFuncSetCacheConfig, 1,
     (void *hfunc, int config), (hfunc, config)) { (void)hfunc; (void)config; return 0; }
 METAOPS_API(CUresult, cuOccupancyMaxActiveBlocksPerMultiprocessor, 1,
     (int *numBlocks, void *func, int blockSize, size_t dynSMem), (numBlocks, func, blockSize, dynSMem)) {
-    if (g_vendor_lt) return vendor_occupancy(numBlocks, func, blockSize, dynSMem);
+    if (g_vendor_driver) return vendor_occupancy(numBlocks, func, blockSize, dynSMem);
     (void)func;
     if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
 }
 METAOPS_API(CUresult, cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags, 1,
     (int *numBlocks, void *func, int blockSize, size_t dynSMem, unsigned int flags), (numBlocks, func, blockSize, dynSMem, flags)) {
-    if (g_vendor_lt) return vendor_occupancy(numBlocks, func, blockSize, dynSMem);
+    if (g_vendor_driver) return vendor_occupancy(numBlocks, func, blockSize, dynSMem);
     (void)func; (void)flags;
     if (numBlocks) *numBlocks = estimate_max_active_blocks_per_sm(blockSize, dynSMem);
     return 0;
@@ -1695,7 +1701,7 @@ METAOPS_API(CUresult, cuLaunchCooperativeKernel, 1,
 }
 METAOPS_API(CUresult, cuLaunchKernelEx, 1,
     (const void *config, void *f, void **params, void **extra), (config, f, params, extra)) {
-    if (g_vendor_lt) {
+    if (g_vendor_driver) {
         struct VendorLaunchConfig {
             unsigned gx, gy, gz, bx, by, bz, shared;
             void *stream;
@@ -1765,7 +1771,7 @@ METAOPS_API(CUresult, cuTensorMapReplaceAddress, 1,
  * is requested. Symbol lookup and actual invocation have separate diagnostics. */
 static int unsupported_driver_call(void) {
     ensure_init();
-    int status = g_strict_driver || g_vendor_lt ? 801 : 0;
+    int status = g_strict_driver || g_vendor_driver ? 801 : 0;
     metaops_nvtx_unsupported_call(status);
     return status;
 }
@@ -1774,7 +1780,7 @@ static int unsupported_driver_call(void) {
 
 static void *lookup_driver_symbol(const char *sym) {
     if (!sym) return NULL;
-    if (g_vendor_lt) {
+    if (g_vendor_driver) {
         void *fn = vendor_driver_symbol(sym);
         if (fn) return fn;
     }
@@ -3785,7 +3791,11 @@ static int should_redirect_dlopen(const char *filename) {
     if (strncmp(base, "libnvidia-ml.so", 15) == 0) return 1;
     if (strncmp(base, "libcufile.so", 12) == 0) return 1;
     if (strncmp(base, "libnccl.so", 10) == 0) return 1;
-    if (strncmp(base, "libcudnn", 8) == 0) return 1;
+    if (strncmp(base, "libcudnn", 8) == 0) {
+        /* dlopen can precede ensure_init; respect the explicit setting here. */
+        const char *vendor = getenv("METAOPS_CUDNN_LIBRARY");
+        return !(vendor && *vendor);
+    }
     return 0;
 }
 
@@ -3814,8 +3824,26 @@ __asm__(".symver metaops_dlopen_234, dlopen@@GLIBC_2.34");
 
 static pthread_once_t g_vendor_once = PTHREAD_ONCE_INIT;
 static void *g_vendor_handle;
+static void *g_vendor_blas_handle, *g_vendor_dnn_handle;
+static pthread_once_t g_vendor_blas_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_vendor_dnn_once = PTHREAD_ONCE_INIT;
+static int metaops_vendor_unavailable(const char *name) {
+    if (!strcmp(name, "cudnnGetVersion") || !strcmp(name, "cublasLtGetVersion"))
+        return 0;
+    /* cuDNN 9: NOT_SUPPORTED; cuBLAS: INVALID_VALUE. Never fall back silently. */
+    return !strncmp(name, "cudnn", 5) ? 3000 : 7;
+}
 static void metaops_vendor_completed(const char *name, int status) {
-    if (status || strcmp(name, "cublasLtMatmul")) return;
+    if (status)
+        return;
+    if (!strcmp(name, "cudnnBackendExecute")) {
+        record_api_call(name);
+        return;
+    }
+    if (strcmp(name, "cublasLtMatmul") && strncmp(name, "cublasGemm", 10) &&
+        strncmp(name, "cublasSgemm", 10) && strncmp(name, "cublasDgemm", 10) &&
+        strncmp(name, "cublasHgemm", 10))
+        return;
     record_api_call(name);
     pthread_mutex_lock(&g_state_mu);
     g_stats.cublas_gemms++;
@@ -3847,13 +3875,75 @@ static void init_vendor_library(void) {
         g_vendor_handle = NULL;
     }
 }
+/* Reject interposer self-loading before invoking a version function. */
+static void *vendor_external_symbol(void *handle, const char *name) {
+    void *fn = handle ? dlsym(handle, name) : NULL;
+    Dl_info target, self;
+    if (!fn || !dladdr(fn, &target) || !dladdr(metaops_vendor_symbol, &self) ||
+        target.dli_fbase == self.dli_fbase)
+        return NULL;
+    return fn;
+}
+static void *vendor_open(const char *variable, const char *label) {
+    const char *path = getenv(variable);
+    if (!path || !*path)
+        return NULL;
+    resolve_real_dlopen();
+    void *handle = g_real_dlopen ? g_real_dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+    if (!handle)
+        fprintf(stderr, "[metaops] Unable to load %s host library: %s\n", label, dlerror());
+    return handle;
+}
+static void init_vendor_blas(void) {
+    void *handle = vendor_open("METAOPS_CUBLAS_LIBRARY", "cuBLAS");
+    if (!handle)
+        return;
+    int (*property)(int, int *) = vendor_external_symbol(handle, "cublasGetProperty");
+    int major = 0, minor = 0, patch = 0;
+    if (!property || property(0, &major) || property(1, &minor) || property(2, &patch) ||
+        !((major == 13 && minor == 1 && patch == 1) || (major == 12 && minor == 6 && patch == 4)) ||
+        sizeof(void *) != 8 || g_hw.major != 8) {
+        fprintf(stderr, "[metaops] Unsupported cuBLAS host ABI/device: %d.%d.%d sm=%d%d\n", major, minor,
+                patch, g_hw.major, g_hw.minor);
+        dlclose(handle);
+        return;
+    }
+    g_vendor_blas_handle = handle;
+}
+static void init_vendor_dnn(void) {
+    void *handle = vendor_open("METAOPS_CUDNN_LIBRARY", "cuDNN");
+    if (!handle)
+        return;
+    size_t (*version)(void) = vendor_external_symbol(handle, "cudnnGetVersion");
+    size_t v = version ? version() : 0;
+    if (v != 92400 || sizeof(void *) != 8 || g_hw.major != 8) {
+        fprintf(stderr, "[metaops] Unsupported cuDNN host ABI/device: %zu sm=%d%d\n", v, g_hw.major,
+                g_hw.minor);
+        dlclose(handle);
+        return;
+    }
+    g_vendor_dnn_handle = handle;
+}
 static void *metaops_vendor_symbol(const char *name, int *enabled) {
     ensure_init();
-    *enabled = g_vendor_lt && strncmp(name, "cublasLt", 8) == 0;
-    if (!*enabled)
+    void *handle = NULL;
+    if (strncmp(name, "cublasLt", 8) == 0 && g_vendor_lt) {
+        *enabled = 1;
+        pthread_once(&g_vendor_once, init_vendor_library);
+        handle = g_vendor_handle;
+    } else if (strncmp(name, "cublas", 6) == 0 && strncmp(name, "cublasLt", 8) != 0 && g_vendor_blas) {
+        *enabled = 1;
+        pthread_once(&g_vendor_blas_once, init_vendor_blas);
+        handle = g_vendor_blas_handle;
+    } else if (strncmp(name, "cudnn", 5) == 0 && g_vendor_dnn) {
+        *enabled = 1;
+        pthread_once(&g_vendor_dnn_once, init_vendor_dnn);
+        handle = g_vendor_dnn_handle;
+    } else {
+        *enabled = 0;
         return NULL;
-    pthread_once(&g_vendor_once, init_vendor_library);
-    void *fn = g_vendor_handle ? dlsym(g_vendor_handle, name) : NULL;
+    }
+    void *fn = handle ? dlsym(handle, name) : NULL;
     if (fn) {
         Dl_info target, self;
         if (dladdr(fn, &target) && dladdr(metaops_vendor_symbol, &self) && target.dli_fbase == self.dli_fbase)
