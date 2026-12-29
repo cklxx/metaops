@@ -757,6 +757,22 @@ METAOPS_API(cudaError_t, cudaMallocHost, 2,
     (void **ptr, size_t size), (ptr, size)) { return metaops_impl_cudaHostAlloc(ptr, size, 0); }
 METAOPS_API(cudaError_t, cudaFreeHost, 2,
     (void *ptr), (ptr)) { vmem_free(ptr); return 0; }
+/* Backed host allocations have a same-address alias in simulated UVA.
+ * Registration of caller-owned memory is not tracked by this interposer. */
+METAOPS_API(cudaError_t, cudaHostGetDevicePointer, 2,
+    (void **device, void *host, unsigned int flags), (device, host, flags)) {
+    record_api_call("cudaHostGetDevicePointer");
+    if (!device || !host || flags != 0) return 1;
+    *device = NULL;
+    ensure_init();
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a = find_alloc_containing_locked(host);
+    int backed_host = a && a->is_host && !a->is_large;
+    if (backed_host) *device = host;
+    pthread_mutex_unlock(&g_state_mu);
+    return backed_host ? 0 : 1;
+}
+
 METAOPS_API(cudaError_t, cudaHostRegister, 2,
     (void *ptr, size_t size, unsigned int flags), (ptr, size, flags)) { (void)ptr; (void)size; (void)flags; return 0; }
 METAOPS_API(cudaError_t, cudaHostUnregister, 2,
@@ -1522,6 +1538,37 @@ METAOPS_API(CUresult, cuCtxSetCurrent, 1,
     (CUcontext ctx), (ctx)) { (void)ctx; return 0; }
 METAOPS_API(CUresult, cuCtxGetDevice, 1,
     (CUdevice *dev), (dev)) { if (dev) *dev = t_current_device; return 0; }
+
+/* The shim represents the primary context by device ordinal. This tracks
+ * only the modeled printf FIFO limit; no GPU printf buffer is allocated. */
+static size_t g_printf_fifo_limit[256];
+
+METAOPS_API(CUresult, cuCtxGetLimit, 1,
+    (size_t *value, int limit), (value, limit)) {
+    if (!value) return 1;
+    if (limit != 1) return 215; /* CUDA_ERROR_UNSUPPORTED_LIMIT */
+    ensure_init();
+    int dev = t_current_device;
+    if (dev < 0 || dev >= g_num_gpus || dev >= 256) return 201;
+    pthread_mutex_lock(&g_state_mu);
+    *value = g_printf_fifo_limit[dev] ? g_printf_fifo_limit[dev] : (1u << 20);
+    pthread_mutex_unlock(&g_state_mu);
+    return 0;
+}
+
+METAOPS_API(CUresult, cuCtxSetLimit, 1,
+    (int limit, size_t value), (limit, value)) {
+    if (limit != 1) return 215; /* CUDA_ERROR_UNSUPPORTED_LIMIT */
+    if (!value) return 1;
+    ensure_init();
+    int dev = t_current_device;
+    if (dev < 0 || dev >= g_num_gpus || dev >= 256) return 201;
+    pthread_mutex_lock(&g_state_mu);
+    g_printf_fifo_limit[dev] = value;
+    pthread_mutex_unlock(&g_state_mu);
+    return 0;
+}
+
 METAOPS_API(CUresult, cuCtxSynchronize, 1,
     (void), ()) { return 0; }
 METAOPS_API(CUresult, cuGetErrorString, 1,

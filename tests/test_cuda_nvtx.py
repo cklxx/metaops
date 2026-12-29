@@ -26,8 +26,8 @@ def test_public_entry_inventory():
     )
     entries = re.findall(r"^METAOPS_API\([^,]+,\s*(\w+)", source, re.MULTILINE)
     entries += re.findall(r"^METAOPS_API_STRING\(\s*(\w+)", source, re.MULTILINE)
-    assert len(set(entries)) == 137
-    assert len({n for n in entries if n.startswith("cuda")}) == 82
+    assert len(set(entries)) == 140
+    assert len({n for n in entries if n.startswith("cuda")}) == 83
 
 
 def test_capture_off_preserves_errno(tmp_path):
@@ -106,7 +106,7 @@ def test_real_nsys_all_entries_ranges_and_returns(tmp_path):
     exports = {
         n for n in exports if re.fullmatch(r"cuda[A-Z]\w*|cu[A-Z]\w*", n) and not n.startswith("cuFile")
     }
-    assert len(exports) == 137
+    assert len(exports) == 140
     profile = parse_nsys_sqlite(str(prefix) + ".sqlite")
     expected = Counter(n.split(":")[1] for thread in threads for n in thread["expected"])
     assert profile.api_counts == expected

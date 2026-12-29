@@ -83,6 +83,57 @@ def test_cuda_runtime_virtual_memory_and_small_roundtrip(tmp_path: Path) -> None
     assert lib.cudaFree(dev_big) == 0
 
 
+def test_cuda_host_device_pointer_alias_and_lifetime(tmp_path: Path) -> None:
+    lib = ctypes.CDLL(str(build_cuda_interposer(out_dir=tmp_path)))
+    host = ctypes.c_void_p()
+    alias = ctypes.c_void_p()
+    assert lib.cudaHostAlloc(ctypes.byref(host), ctypes.c_size_t(32), 2) == 0
+    assert host.value is not None
+    try:
+        assert lib.cudaHostGetDevicePointer(ctypes.byref(alias), host, 0) == 0
+        assert alias.value == host.value
+        ctypes.memmove(host, b"metaops", 7)
+        assert ctypes.string_at(alias, 7) == b"metaops"
+
+        offset = ctypes.c_void_p(host.value + 2)
+        assert lib.cudaHostGetDevicePointer(ctypes.byref(alias), offset, 0) == 0
+        assert ctypes.string_at(alias, 5) == b"taops"
+        assert lib.cudaHostGetDevicePointer(ctypes.byref(alias), host, 1) != 0
+
+        unregistered = ctypes.create_string_buffer(8)
+        assert lib.cudaHostGetDevicePointer(ctypes.byref(alias), unregistered, 0) != 0
+        assert alias.value is None
+    finally:
+        assert lib.cudaFreeHost(host) == 0
+    assert lib.cudaHostGetDevicePointer(ctypes.byref(alias), host, 0) != 0
+    assert alias.value is None
+
+
+def test_cuda_ctx_printf_fifo_limit_is_device_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("METAOPS_CUDA_NUM_GPUS", "2")
+    lib = ctypes.CDLL(str(build_cuda_interposer(out_dir=tmp_path)))
+    printf_fifo_limit = 1  # CU_LIMIT_PRINTF_FIFO_SIZE
+    value = ctypes.c_size_t()
+    assert lib.cuInit(0) == 0
+    assert lib.cudaSetDevice(0) == 0
+    assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 0
+    assert value.value == 1 << 20
+    assert lib.cuCtxSetLimit(printf_fifo_limit, ctypes.c_size_t(2 << 20)) == 0
+
+    assert lib.cudaSetDevice(1) == 0
+    assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 0
+    assert value.value == 1 << 20
+    assert lib.cuCtxSetLimit(printf_fifo_limit, ctypes.c_size_t(3 << 20)) == 0
+    assert lib.cudaSetDevice(0) == 0
+    assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 0
+    assert value.value == 2 << 20
+
+    assert lib.cuCtxGetLimit(ctypes.byref(value), 0) == 215  # CUDA_ERROR_UNSUPPORTED_LIMIT
+    assert lib.cuCtxSetLimit(0, ctypes.c_size_t(128)) == 215
+    assert lib.cuCtxGetLimit(None, printf_fifo_limit) == 1
+    assert lib.cuCtxSetLimit(printf_fifo_limit, ctypes.c_size_t(0)) == 1
+
+
 def test_cublaslt_roofline_timing_and_event_elapsed_time(tmp_path: Path) -> None:
     so = build_cuda_interposer(out_dir=tmp_path)
     lib = ctypes.CDLL(str(so))

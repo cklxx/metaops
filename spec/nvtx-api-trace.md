@@ -47,7 +47,7 @@ including distinct `cuLaunchKernel` and `cudaLaunchKernel` entries.
 
 ## Scope
 
-The shim instruments 82 Runtime and 55 Driver exports, including getters,
+The shim instruments 83 Runtime and 57 Driver exports, including getters,
 failed calls and calls through resolved function pointers. It also instruments
 75 cuBLAS, cuDNN and NCCL operations. Some library helpers remain uninstrumented.
 
