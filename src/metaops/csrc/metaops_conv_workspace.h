@@ -33,7 +33,7 @@ typedef struct {
     void *ptr[3], *workspace;
     unsigned present;
 } ConvBinding;
-/* Only descriptors involved in a profiled convolution need this storage.
+/* Only descriptors involved in a forward convolution need this storage.
  * Keep ordinary descriptors and SDPA workspace propagation independent. */
 union ConvState {
     ConvAttrs attrs;
@@ -135,54 +135,46 @@ static int conv_attribute(MetaCudnnDesc *d, int id, int type, int64_t count, con
     return 0;
 }
 
-static int conv_field(char *key, size_t size, size_t *pos, const ConvAttrs *a, int idx, int n) {
-    if (a->count[idx] != n) return 0;
-    for (int i = 0; i < n; ++i) {
-        int len = snprintf(key + *pos, size - *pos, ":%lld", (long long)a->data[idx][i]);
-        if (len <= 0 || (size_t)len >= size - *pos) return 0;
-        *pos += (size_t)len;
-    }
-    return 1;
-}
-
-/* Generic, versioned selection by dense forward-convolution descriptor.
- * Never treat all convolutions or every use of the backend as a memset. */
-static int conv_clear(const MetaCudnnDesc *d, size_t *bytes) {
+/* Fold dense forward convolution into a virtual GEMM without im2col:
+ * M = batch * output spatial volume, N = output channels,
+ * K = input channels * filter volume. Grouped/fused plans are excluded. */
+static size_t conv_clear_bytes(const MetaCudnnDesc *d) {
     if (!d || !d->ws || d->rejected || d->desc_type != WS_PLAN || d->workspace_size) return 0;
     const ForwardConv *f = &d->ws->fwd;
     if (f->present != 63 || f->alpha != 1.0f || f->beta != 0.0f) return 0;
-    char key[512] = "CONV";
-    size_t pos = 4;
-    const int fields[] = {0, 1, 6, 2, 3, 4, 5};
-    int64_t rank = f->conv.data[6][0];
+    const ConvAttrs *conv = &f->conv;
+    int64_t rank = conv->data[6][0];
     if (rank != 2 && rank != 3) return 0;
     for (int i = 0; i < 7; ++i)
-        if (!conv_field(key, sizeof key, &pos, &f->conv, fields[i], i < 3 ? 1 : (int)rank)) return 0;
+        if (conv->count[i] != (i >= 2 && i <= 5 ? rank : 1)) return 0;
+    int64_t type = f->tensor[0].data[1][0];
+    unsigned elem = type == 0 ? 4 : (type == 2 || type == 9 ? 2 : 0);
+    int64_t compute = conv->data[0][0];
+    unsigned accum = compute == 0 ? 4 : (compute == 2 ? 2 : 0);
+    if (!elem || !accum) return 0;
     for (int i = 0; i < 3; ++i) {
         const ConvAttrs *t = &f->tensor[i];
-        if (t->count[6] != 1 || !conv_field(key, sizeof key, &pos, t, 1, 1) ||
-            !conv_field(key, sizeof key, &pos, t, 0, 1) ||
-            !conv_field(key, sizeof key, &pos, t, 2, (int)rank + 2) ||
-            !conv_field(key, sizeof key, &pos, t, 3, (int)rank + 2))
-            return 0;
+        if (t->count[0] != 1 || t->count[1] != 1 || t->data[1][0] != type ||
+            t->count[2] != rank + 2 || t->count[3] != rank + 2 || t->count[6] != 1) return 0;
+        for (int j = 0; j < rank + 2; ++j)
+            if (t->data[2][j] <= 0 || t->data[2][j] > INT_MAX) return 0;
     }
-    const MetaWorkspaceRule *r = workspace_find(key);
-    if (!r) return 0;
-    if (r->policy == 'W') {
-        *bytes = r->clear_bytes; /* calibrated extent, not the entire vendor workspace */
-        return 1;
-    }
-    /* A unit-stride pointwise convolution can dispatch to a direct GEMM.
-     * Model only the explicitly selected single-partition universal path. */
     const int64_t *x = f->tensor[0].data[2], *w = f->tensor[1].data[2], *y = f->tensor[2].data[2];
-    if (r->policy != 'U' || r->partitions != 1 || x[0] != 1 || y[0] != 1 ||
-        w[0] != y[1] || w[1] != x[1]) return 0;
-    for (int i = 0; i < rank; ++i)
-        if (w[2 + i] != 1 || x[2 + i] != y[2 + i] || f->conv.data[2][i] != 1 ||
-            f->conv.data[3][i] != 1 || f->conv.data[4][i] || f->conv.data[5][i])
-            return 0;
-    *bytes = 0;
-    return 1;
+    if (x[0] != y[0] || x[1] != w[1] || y[1] != w[0]) return 0;
+    int64_t m = y[0], n = y[1], k = w[1];
+    for (int i = 0; i < rank; ++i) {
+        int64_t dilation = conv->data[2][i], stride = conv->data[3][i];
+        int64_t post = conv->data[4][i], pre = conv->data[5][i];
+        if (dilation <= 0 || dilation > INT_MAX || stride <= 0 || stride > INT_MAX ||
+            post < 0 || post > INT_MAX || pre < 0 || pre > INT_MAX) return 0;
+        int64_t extent = x[i + 2] + pre + post - 1 - dilation * (w[i + 2] - 1);
+        if (extent < 0 || extent / stride + 1 != y[i + 2]) return 0;
+        m *= y[i + 2];
+        k *= w[i + 2];
+        if (m > INT_MAX || k > INT_MAX) return 0;
+    }
+    WorkspacePlan plan = plan_workspace((int)m, (int)n, (int)k, elem, accum, g_small_limit, REDUCTION_INPLACE);
+    return semaphore_bytes(plan, (int)m, (int)n, (int)k, g_small_limit);
 }
 
 /* Never change the execution plan's externally reported workspace size.
@@ -226,21 +218,19 @@ static int conv_bound(const ConvBinding *b, const ForwardConv *f) {
 }
 
 static void init_conv_workspace(void *handle, const MetaCudnnDesc *plan, const MetaCudnnDesc *pack) {
-    size_t bytes;
-    if (!handle || !pack || !pack->ws || pack->rejected || pack->desc_type != WS_PACK || !conv_clear(plan, &bytes))
-        return;
-    if (!conv_bound(&pack->ws->binding, &plan->ws->fwd)) return;
+    if (!handle || !pack || !pack->ws || pack->rejected || pack->desc_type != WS_PACK) return;
+    ensure_init();
+    size_t bytes = conv_clear_bytes(plan);
+    if (!bytes || !conv_bound(&pack->ws->binding, &plan->ws->fwd)) return;
     ConvHandle *h = handle;
-    /* Non-null base even for a one-partition universal GEMM. */
-    size_t required = bytes ? bytes : sizeof(int32_t);
-    if (h->device != t_current_device || h->capacity < required) {
-        void *buffer = vmem_alloc(required, 0);
+    if (h->device != t_current_device || h->capacity < bytes) {
+        void *buffer = vmem_alloc(bytes, 0);
         if (!buffer) return;
         vmem_free(h->scratch);
         h->device = t_current_device;
         h->scratch = buffer;
-        h->capacity = required;
+        h->capacity = bytes;
     }
-    if (device_workspace(h->scratch, required)) (void)cudaMemsetAsync(h->scratch, 0, bytes, h->stream);
+    if (device_workspace(h->scratch, bytes)) (void)cudaMemsetAsync(h->scratch, 0, bytes, h->stream);
 }
 #endif

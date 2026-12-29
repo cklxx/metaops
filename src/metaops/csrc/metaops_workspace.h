@@ -1,147 +1,101 @@
-/*
- * Internal workspace models, included after the Runtime API definitions.
- * A calibration describes algorithm choices for operator signatures, never
- * the order, frequency, thread or position of calls in a particular trace.
- * The original behavior is retained when a profile or a safe match is absent.
- */
+/* A split-K scheduling model for the virtual device. A serial reduction
+ * needs one semaphore per output tile, independent of the number of slices.
+ * The candidate tile IDs come from cublasLtMatmulTile_t. */
 #ifndef METAOPS_WORKSPACE_H
 #define METAOPS_WORKSPACE_H
 
 #include <limits.h>
 
+typedef struct { unsigned id, m, n; } WorkspaceTile;
+static const WorkspaceTile workspace_tiles[] = {
+    {15, 64, 64}, {17, 64, 128}, {18, 128, 64},
+    {20, 128, 128}, {23, 128, 256}, {24, 256, 128}
+};
+#define TILE_COUNT (sizeof(workspace_tiles) / sizeof(workspace_tiles[0]))
+
+enum {
+    REDUCTION_NONE = 0, REDUCTION_INPLACE = 1, REDUCTION_COMPUTE = 2,
+    REDUCTION_OUTPUT = 4, REDUCTION_ALL = 7
+};
 typedef struct {
-    char signature[512];
-    union {
-        unsigned tile_m;      /* GEMM U/S */
-        unsigned clear_bytes; /* measured convolution W */
-    };
-    unsigned tile_n, partitions;
-    char policy;
-} MetaWorkspaceRule;
+    uint32_t tile_id, slices, reduction;
+} WorkspacePlan;
 
-static MetaWorkspaceRule *workspace_rules;
-static size_t workspace_count;
-static int has_conv_rules;
-
-static int workspace_compare(const void *a, const void *b) {
-    const MetaWorkspaceRule *x = a, *y = b;
-    return strcmp(x->signature, y->signature);
+static const WorkspaceTile *workspace_tile(unsigned id) {
+    for (size_t i = 0; i < TILE_COUNT; ++i)
+        if (workspace_tiles[i].id == id) return &workspace_tiles[i];
+    return NULL;
 }
 
-static int workspace_uint(const char *s, unsigned *out) {
-    if (!s || *s < '0' || *s > '9') return 0;
-    char *end = NULL;
-    errno = 0;
-    unsigned long v = strtoul(s, &end, 10);
-    if (*end || errno || v > UINT_MAX) return 0;
-    *out = (unsigned)v;
-    return 1;
+static uint64_t ceil_div_u64(uint64_t x, uint64_t y) {
+    return x / y + (x % y != 0);
 }
 
-/* Reject malformed keys even if another record in the file would match.
- * GEMM has 16 fields. Convolution vectors depend on the spatial rank. */
-static int workspace_key_valid(const char *key, int conv) {
-    const char *p = strchr(key, ':');
-    int expected = conv ? 0 : 16;
-    int fields = 0;
-    while (p && *p == ':') {
-        ++p;
-        ++fields;
-        if (*p == '-' && !conv && fields == 15) ++p; /* EX default algorithm */
-        if (*p < '0' || *p > '9') return 0;
-        char *end;
-        errno = 0;
-        unsigned long long value = strtoull(p, &end, 10);
-        if (errno || value > INT64_MAX) return 0;
-        if (conv && fields == 3) {
-            if (value != 2 && value != 3) return 0;
-            expected = 21 + 10 * (int)value;
-        }
-        p = end;
-    }
-    return p && !*p && fields == expected;
+/* All geometry passed to the planner is positive and fits in int32. */
+static uint64_t output_tiles(int m, int n, const WorkspaceTile *tile) {
+    return ceil_div_u64(m, tile->m) * ceil_div_u64(n, tile->n);
 }
 
-static void load_workspace_rules(void) {
-    const char *path = getenv("METAOPS_CUDA_WORKSPACE_PROFILE");
-    if (!path || !*path) return;
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        fprintf(stderr, "[metaops] cannot open workspace profile, disabled\n");
-        return;
-    }
-    MetaWorkspaceRule *rules = NULL;
-    size_t count = 0, capacity = 0;
-    int conv = 0;
-    char line[768], header[128];
-    snprintf(header, sizeof header, "metaops-workspace-v1 %d %d %d %d", METAOPS_CUDA_VERSION, g_hw.major,
-             g_hw.minor, g_hw.num_sms);
-    if (!fgets(line, sizeof line, f)) goto reject;
-    line[strcspn(line, "\r\n")] = 0;
-    if (strcmp(header, line)) goto reject;
-    while (fgets(line, sizeof line, f)) {
-        if (!strchr(line, '\n') && !feof(f)) goto reject;
-        if (line[0] == '#' || line[0] == '\n') continue;
-        char *save = NULL;
-        const char *space = " \t\r\n";
-        char *key = strtok_r(line, space, &save);
-        char *kind = strtok_r(NULL, space, &save);
-        MetaWorkspaceRule r = {0};
-        if (!key || strlen(key) >= sizeof r.signature || !kind || strlen(kind) != 1 ||
-            !workspace_uint(strtok_r(NULL, space, &save), &r.tile_m) ||
-            !workspace_uint(strtok_r(NULL, space, &save), &r.tile_n) ||
-            !workspace_uint(strtok_r(NULL, space, &save), &r.partitions) || strtok_r(NULL, space, &save))
-            goto reject;
-        r.policy = kind[0];
-        if (!strncmp(key, "LT:", 3) || !strncmp(key, "EX:", 3)) {
-            /* U: universal GEMM with workspace, S: serial split-K only. */
-            if ((r.policy != 'U' && r.policy != 'S') || !r.tile_m || !r.tile_n || !r.partitions ||
-                (r.policy == 'S' && r.partitions == 1))
-                goto reject;
-        } else if (!strncmp(key, "CONV:", 5)) {
-            conv = 1;
-            if (r.policy == 'W') {
-                if (!r.tile_m || r.tile_m > (1u << 24) || r.tile_n || r.partitions) goto reject;
-            } else if (r.policy != 'U' || !r.tile_m || !r.tile_n || r.partitions != 1)
-                goto reject;
-        } else
-            goto reject;
-        if (!workspace_key_valid(key, !strncmp(key, "CONV:", 5))) goto reject;
-        strcpy(r.signature, key);
-        if (count == capacity) {
-            if (capacity >= 4096) goto reject;
-            capacity = capacity ? capacity * 2 : 32;
-            MetaWorkspaceRule *next = realloc(rules, capacity * sizeof *next);
-            if (!next) goto reject;
-            rules = next;
-        }
-        rules[count++] = r;
-    }
-    if (ferror(f) || !count) goto reject;
-    qsort(rules, count, sizeof *rules, workspace_compare);
-    for (size_t i = 1; i < count; ++i)
-        if (!workspace_compare(&rules[i - 1], &rules[i])) goto reject;
-    fclose(f);
-    workspace_rules = rules;
-    workspace_count = count;
-    has_conv_rules = conv;
-    return;
-reject:
-    free(rules);
-    fclose(f);
-    fprintf(stderr, "[metaops] incompatible or malformed workspace profile, disabled\n");
+static size_t semaphore_bytes(WorkspacePlan plan, int m, int n, int k, size_t capacity) {
+    if (plan.reduction != REDUCTION_INPLACE || plan.slices <= 1 || plan.slices > (unsigned)k)
+        return 0;
+    const WorkspaceTile *tile = workspace_tile(plan.tile_id);
+    if (!tile) return 0;
+    uint64_t count = output_tiles(m, n, tile);
+    if (count > capacity / sizeof(int32_t)) return 0;
+    return (size_t)count * sizeof(int32_t);
 }
 
-static int workspace_enabled(void) {
+/* Prefer independent partials when at least two full output matrices fit.
+ * Otherwise a split requires one in-place counter per tile. Compare the
+ * eligible schedules with an unsplit grid. One wave runs one block per SM.
+ * Costs are byte equivalents and do not advance the simulated clock. */
+static WorkspacePlan plan_workspace(int m, int n, int k, unsigned elem, unsigned accum,
+                                    size_t capacity, unsigned mask) {
     ensure_init();
-    return workspace_count != 0;
-}
-
-static const MetaWorkspaceRule *workspace_find(const char *key) {
-    MetaWorkspaceRule q;
-    if (!workspace_count || strlen(key) >= sizeof q.signature) return NULL;
-    strcpy(q.signature, key);
-    return bsearch(&q, workspace_rules, workspace_count, sizeof *workspace_rules, workspace_compare);
+    WorkspacePlan best = {0, 1, REDUCTION_NONE};
+    if (m <= 0 || n <= 0 || k <= 0 || !elem || !accum || g_hw.num_sms <= 0) return best;
+    unsigned sms = (unsigned)g_hw.num_sms;
+    uint64_t outputs = (uint64_t)m * n;
+    unsigned partial = (mask & REDUCTION_OUTPUT) ? elem : accum;
+    uint64_t slots = capacity / partial / outputs;
+    int parallel = (mask & (REDUCTION_OUTPUT | REDUCTION_COMPUTE)) && slots >= 2;
+    unsigned reduction = parallel ? (mask & REDUCTION_OUTPUT ? REDUCTION_OUTPUT : REDUCTION_COMPUTE)
+                                  : REDUCTION_INPLACE;
+    double peak = elem == 4 ? g_hw.peak_fp32_tflops : g_hw.peak_bf16_tflops;
+    double bytes_per_flop = g_hw.hbm_bw_gbps / (1000.0 * peak);
+    unsigned vector = 16 / elem;  /* 128-bit K loads */
+    uint64_t vectors = ceil_div_u64(k, vector);
+    double best_cost = INFINITY;
+    for (size_t i = 0; i < TILE_COUNT; ++i) {
+        const WorkspaceTile *tile = &workspace_tiles[i];
+        uint64_t grid = output_tiles(m, n, tile);
+        uint64_t waves = ceil_div_u64(grid, sms);
+        double area = tile->m * tile->n;
+        double panel = fmax((tile->m + tile->n) * elem, 2.0 * area * bytes_per_flop);
+        uint64_t limit = parallel ? slots : sms;
+        if (!(mask & reduction) || grid > capacity / sizeof(int32_t)) limit = 1;
+        /* Try powers of two, bounding the search by available SMs and K vectors. */
+        for (uint64_t split = 1; split <= limit && split <= sms && split <= vectors; split *= 2) {
+            if (grid > UINT64_MAX / split) break;
+            uint64_t depth = ceil_div_u64(vectors, split) * vector;
+            uint64_t compute_waves = ceil_div_u64(grid * split, sms);
+            double cost = compute_waves * panel * depth;
+            if (parallel && split > 1) {
+                /* Write partials, then read them once and produce the output. */
+                cost += area * (partial * (compute_waves + (double)waves * split) + elem * (double)waves);
+            } else {
+                /* Each subsequent in-place slice reads and updates its tile. */
+                cost += waves * area * elem * (2 * split - 1);
+            }
+            if (cost < best_cost || (cost == best_cost && split < best.slices)) {
+                best_cost = cost;
+                best = (WorkspacePlan){tile->id, (uint32_t)split,
+                                       split == 1 ? REDUCTION_NONE : reduction};
+            }
+        }
+    }
+    return best;
 }
 
 static int device_workspace(const void *ptr, size_t capacity) {
@@ -169,66 +123,95 @@ static int separate_matrix(const void *ptr, int64_t rows, int64_t cols, int64_t 
 }
 
 typedef struct {
-    int64_t m, n, k;
-    int ta, tb, at, bt, ct;
-    int64_t lda, ldb, ldc;
-    int compute, scale, epilogue, algorithm;
+    int m, n, k, ta, tb, type, compute;
+    int64_t lda, ldb, ldc, ldd;
 } WorkspaceGemm;
 
-/* Only model a measured algorithm class. Parallel split-K with a
- * separate reduction kernel must not initialize a semaphore array. */
-static int gemm_workspace_bytes(const WorkspaceGemm *g, int lt, size_t capacity, size_t *result) {
-    if (!capacity || g->m <= 0 || g->n <= 0 || g->k <= 0 || (unsigned)g->ta > 1 ||
-        (unsigned)g->tb > 1)
-        return 0;
-    char key[512];
-    int len = snprintf(key, sizeof key, "%s:%lld:%lld:%lld:%d:%d:%d:%d:%d:%lld:%lld:%lld:%d:%d:%d:%d:%zu",
-                       lt ? "LT" : "EX", (long long)g->m, (long long)g->n, (long long)g->k, g->ta, g->tb,
-                       g->at, g->bt, g->ct, (long long)g->lda, (long long)g->ldb, (long long)g->ldc,
-                       g->compute, g->scale, g->epilogue, g->algorithm, capacity);
-    if (len < 0 || (size_t)len >= sizeof key) return 0;
-    const MetaWorkspaceRule *r = workspace_find(key);
-    if (!r || r->partitions > (uint64_t)g->k) return 0;
-    /* Universal GEMM initializes a supplied semaphore pointer even when
-     * there is just one K partition. In that case the required size is
-     * zero. Other policies require more than one K partition. */
-    if (r->partitions == 1) {
-        *result = 0;
-        return r->policy == 'U';
-    }
-    size_t tm = 1 + ((uint64_t)g->m - 1) / r->tile_m;
-    size_t tn = 1 + ((uint64_t)g->n - 1) / r->tile_n;
-    if (tm > capacity / sizeof(int32_t) / tn) return 0;
-    *result = tm * tn * sizeof(int32_t);
-    return 1;
+static unsigned gemm_element_bytes(int type) {
+    return type == 0 ? 4 : (type == 2 || type == 14 ? 2 : 0); /* FP32, FP16, BF16 */
 }
 
-/* The timing model has a fallback width for unknown types. Never use an
- * estimated width to authorize a write to a possibly overlapping buffer. */
-static unsigned workspace_element_bytes(int type) {
-    switch (type) {
-        case 0: case 1: case 2: case 3: case 8: case 14: case 28: case 29:
-            return cuda_dtype_bytes(type, NULL);
+static unsigned accumulator_bytes(int compute) {
+    switch (compute) {
+        case 2: case 64: case 65: return 2; /* CUDA_R_16F and CUBLAS_COMPUTE_16F */
+        case 0: case 68: case 69: case 74: case 75: case 77: return 4; /* FP32 */
         default: return 0;
     }
 }
 
-static void init_gemm_workspace(const WorkspaceGemm *g, int lt, const void *a, const void *b, const void *c,
+static size_t lt_workspace_bytes(WorkspacePlan plan, const WorkspaceGemm *g, size_t capacity) {
+    if (plan.reduction == REDUCTION_OUTPUT || plan.reduction == REDUCTION_COMPUTE) {
+        size_t partial = plan.reduction == REDUCTION_OUTPUT
+                             ? gemm_element_bytes(g->type) : accumulator_bytes(g->compute);
+        /* The planner already bounded the number of matrices by the budget. */
+        return (size_t)g->m * g->n * partial * plan.slices;
+    }
+    return semaphore_bytes(plan, g->m, g->n, g->k, capacity);
+}
+
+static void init_gemm_workspace(const WorkspaceGemm *g, const WorkspacePlan *selected,
+                                const void *a, const void *b, const void *c, const void *d,
                                 void *workspace, size_t capacity, cudaStream_t stream) {
-    size_t bytes;
-    if (!workspace || ((uintptr_t)workspace & 255u) || !a || !b || !c ||
-        !gemm_workspace_bytes(g, lt, capacity, &bytes))
+    unsigned elem = gemm_element_bytes(g->type);
+    if (!elem || !workspace || ((uintptr_t)workspace & 255u) || capacity < sizeof(int32_t) ||
+        g->m <= 0 || g->n <= 0 || g->k <= 0 || (unsigned)g->ta > 1 || (unsigned)g->tb > 1)
         return;
-    if (!device_workspace(workspace, capacity) ||
-        !separate_matrix(a, g->ta ? g->k : g->m, g->ta ? g->m : g->k, g->lda, workspace_element_bytes(g->at),
-                         workspace, capacity) ||
-        !separate_matrix(b, g->tb ? g->n : g->k, g->tb ? g->k : g->n, g->ldb, workspace_element_bytes(g->bt),
-                         workspace, capacity) ||
-        !separate_matrix(c, g->m, g->n, g->ldc, workspace_element_bytes(g->ct), workspace, capacity))
+    WorkspacePlan plan = selected ? *selected
+                                  : plan_workspace(g->m, g->n, g->k, elem, accumulator_bytes(g->compute),
+                                                   capacity, REDUCTION_ALL);
+    size_t bytes = semaphore_bytes(plan, g->m, g->n, g->k, capacity);
+    if (!bytes || !device_workspace(workspace, capacity) ||
+        !separate_matrix(a, g->ta ? g->k : g->m, g->ta ? g->m : g->k, g->lda, elem, workspace, capacity) ||
+        !separate_matrix(b, g->tb ? g->n : g->k, g->tb ? g->k : g->n, g->ldb, elem, workspace, capacity) ||
+        !separate_matrix(c, g->m, g->n, g->ldc, elem, workspace, capacity) ||
+        !separate_matrix(d, g->m, g->n, g->ldd, elem, workspace, capacity))
         return;
-    /* Exactly one normal Runtime entry, including its real backing-store effect.
-     * Never emit a synthetic NVTX range, take a stream lock, or force sync. */
     (void)cudaMemsetAsync(workspace, 0, bytes, stream);
+}
+
+/* cuBLASLt returns a copyable 64-byte opaque algorithm followed by the
+ * workspace size, status, waves and reserved fields. Only decode our own
+ * algorithm records. Native vendor algorithms are opaque to the shim. */
+typedef struct {
+    uint64_t max_workspace;
+    uint32_t reductions;
+} MetaLtPreference;
+
+typedef struct {
+    uint32_t tag;
+    WorkspacePlan plan;
+} MetaLtAlgo;
+
+enum { METAOPS_LT_ALGO = 0x4d4c5401 };
+
+static int lt_read_plan(const void *algo, WorkspacePlan *plan) {
+    MetaLtAlgo record;
+    if (!algo) return 0;
+    memcpy(&record, algo, sizeof(record));
+    if (record.tag != METAOPS_LT_ALGO) return 0;
+    *plan = record.plan;
+    return 1;
+}
+
+static int lt_geometry(const MetaLtMatmulDesc *op, const MetaLtLayout *a, const MetaLtLayout *b,
+                       const MetaLtLayout *c, const MetaLtLayout *d, WorkspaceGemm *g) {
+    if (!op || op->unsupported || !accumulator_bytes(op->compute_type) ||
+        (unsigned)op->transa > 1 || (unsigned)op->transb > 1 ||
+        !a || !b || !c || !d || !gemm_element_bytes(a->cuda_dtype)) return 0;
+    const MetaLtLayout *layouts[] = {a, b, c, d};
+    for (unsigned i = 0; i < 4; ++i) {
+        const MetaLtLayout *l = layouts[i];
+        if (l->batch_count != 1 || l->nonstandard || l->cuda_dtype != a->cuda_dtype ||
+            !l->rows || !l->cols || l->rows > INT_MAX || l->cols > INT_MAX || l->ld < (int64_t)l->rows)
+            return 0;
+    }
+    uint64_t k = op->transa ? a->rows : a->cols;
+    if ((op->transa ? a->cols : a->rows) != d->rows ||
+        (op->transb ? b->cols : b->rows) != k || (op->transb ? b->rows : b->cols) != d->cols ||
+        c->rows != d->rows || c->cols != d->cols) return 0;
+    *g = (WorkspaceGemm){(int)d->rows, (int)d->cols, (int)k, op->transa, op->transb,
+                         a->cuda_dtype, op->compute_type, a->ld, b->ld, c->ld, d->ld};
+    return 1;
 }
 
 #endif

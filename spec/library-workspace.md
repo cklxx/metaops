@@ -1,88 +1,82 @@
-# Library workspace initialization
+# Automatic library workspace initialization
 
-A library call can clear scratch memory before starting its computation.
-The Linux interposer can model this step for selected `cublasGemmEx`,
-`cublasLtMatmul` and cuDNN forward convolution calls. Selection is opt-in.
-Set `METAOPS_CUDA_WORKSPACE_PROFILE` to a trusted local file before starting
-the workload. Without a profile, library behavior is unchanged.
+The Linux interposer models workspace initialization for dense GEMM and
+single forward convolutions. It uses the current operation descriptors,
+available scratch and virtual device. No calibration file, shape list or
+model-specific switch is required.
 
-## Example
+## When a clear is needed
 
-For a default build and the H20 profile, this synthetic example selects a
-single BF16 GEMM signature with a 512-byte workspace.
-
-```bash
-cat > workspace.tsv <<'EOF'
-metaops-workspace-v1 12090 9 0 78
-EX:17:9:7:0:0:14:14:14:17:7:17:68:0:0:-1:512 S 16 8 2
-EOF
-METAOPS_CUDA_WORKSPACE_PROFILE="$PWD/workspace.tsv" \
-    metaops cuda-run --lib-path ./build/libmetaops_cuda.so -- python workload.py
-```
-
-The 17 × 9 output spans four 16 × 8 tiles. Serial split-K uses one
-32-bit semaphore per tile, so the shim clears the first 16 bytes on the
-handle's stream. The rest of the buffer is untouched. The example is also
-covered by `test_workspace_clear_is_nested_inside_gemm`.
-
-## Profile format
-
-The header is `metaops-workspace-v1 CUDART_VERSION SM_MAJOR SM_MINOR SM_COUNT`.
-The shim loads the profile once during initialization. An incompatible header,
-duplicate key or malformed record disables the profile. There can be up to
-4,096 records. Each row contains a colon-separated key and four whitespace-
-separated fields. Blank lines and lines beginning with `#` are allowed.
-
-| Record | Meaning |
-| --- | --- |
-| `key S tile_m tile_n partitions` | Serial split-K GEMM with at least two partitions |
-| `key U tile_m tile_n partitions` | Universal GEMM, including an explicit zero-byte call for one partition |
-| `key W bytes 0 0` | Forward convolution with a known positive clear length of at most 16 MiB |
-
-Choose policies from a calibration for the intended algorithm, library version
-and device. The header checks the Runtime ABI and virtual device, but cannot
-identify a vendor algorithm. An absent key never triggers a clear. A missing
-device activity alone cannot establish that an API call has zero length.
-
-### GEMM
-
-Use `EX` or `LT` followed by these integer fields in order.
+An in-place split-K plan updates each output tile in sequence. Its counter
+array starts at zero. For tile dimensions `Tm` and `Tn` the clear length is
 
 ```text
-M:N:K:transA:transB:typeA:typeB:typeC:lda:ldb:ldc:compute:scale:epilogue:algorithm:capacity
+4 * ceil(M / Tm) * ceil(N / Tn) bytes
 ```
 
-- EX uses zero for scale and epilogue. Bind the workspace with
-  `cublasSetWorkspace_v2` after setting the stream. Setting the stream again
-  resets the binding.
-- LT uses the workspace and stream from the call. Algorithm zero represents
-  the heuristic result returned by the shim. Only the latest result pointer
-  for that operation descriptor, standard single-batch column-major layouts
-  and identical C/D buffers and descriptors are supported.
-- The workspace must be 256-byte aligned, disjoint from all operands and fit
-  in a live virtual device allocation. The shim also checks the operand
-  spans, including strides, on the current device.
+The K partition count controls whether the counters are needed. It does
+not multiply the number of counters. For example, a 137 × 99 output on
+64 × 64 tiles has six counters. An in-place plan with three partitions
+clears 24 bytes. An unsplit plan needs no counters. An out-of-place
+reduction can require a large workspace for partial results while needing
+no counter initialization.
 
-### Forward convolution
+The shim calls the public `cudaMemsetAsync` once on the bound stream for
+a positive counter extent. It never pads the trace with zero-length calls.
+Explicit Runtime calls, including zero-length calls, retain their usual
+[NVTX behavior](nvtx-api-trace.md).
 
-The `CONV` key includes compute type, mode, spatial rank (2 or 3), dilation,
-stride, post-padding and pre-padding. Append the data type, alignment,
-dimensions and strides of X, W and Y in that order. Flatten each array into
-colon-separated integers. UIDs bind tensors at execution and are omitted
-from the key.
+## How the virtual device chooses a plan
 
-Only single forward operations with alpha 1 and beta 0 are eligible. The
-variant pack must bind all three tensors and specify a null external
-workspace. The execution plan must report zero external workspace. The shim
-reuses private device scratch until handle destruction. Use a separate handle
-per host thread. A single-partition U rule is also supported for batch-one
-pointwise convolutions with unit stride, unit dilation and no padding.
+1. Enumerate 64 × 64, 64 × 128, 128 × 64, 128 × 128, 128 × 256 and
+   256 × 128 thread-block tiles. Evaluate the unsplit grid and power-of-two
+   K partitions up to the SM count and the available 128-bit K vectors.
+2. Honor the reduction mask and workspace budget. Prefer independent
+   partial matrices if two or more fit. Otherwise consider in-place
+   reduction when its counters fit. With no usable budget only the unsplit
+   grid is eligible.
+3. Estimate waves assuming one resident block per SM. Compare panel traffic
+   with arithmetic cost using the device's peak throughput and bandwidth.
+   Add partial-result reads and writes. Pick the lowest estimated cost,
+   preferring fewer partitions on a tie. These scores select a schedule
+   without adding time to the existing clock model.
 
-## Observable behavior
+This is a deterministic simulator policy. Vendor libraries may choose
+different kernels, tiles or reductions for the same dimensions. The
+counter size is exact for the selected virtual schedule. Actual vendor
+calls and byte counts can differ.
 
-A match calls the public `cudaMemsetAsync` once inside its parent operation.
-The ordinary [NVTX trace](nvtx-api-trace.md) records the nested Runtime call.
-No extra kernel launch or stream synchronization is inserted. The usual
-virtual-memory policy applies, including the large-allocation backing limit.
-The operation models initialization only. It does not simulate asynchronous
-completion, algorithm selection or numerical results.
+## Supported paths
+
+- **cuBLAS** uses the default or tensor-op default `cublasGemmEx` algorithm.
+  Bind the workspace after setting the stream. A stream change resets the
+  binding.
+- **cuBLASLt** honors the workspace budget (zero by default) and reduction mask
+  of the heuristic search. The returned algorithm is copyable. Its tile ID,
+  split count and reduction scheme can be read or updated via
+  `cublasLtMatmulAlgoConfigGetAttribute` and
+  `cublasLtMatmulAlgoConfigSetAttribute`. Execution recomputes the counter
+  extent for the current layouts. A null algorithm selects a plan from the
+  execution budget. Foreign opaque algorithms are skipped.
+- **cuDNN** validates a single forward convolution with alpha 1, beta 0,
+  matching channels and consistent output dimensions. For 2D and 3D
+  convolution the implicit GEMM has M equal to batch times output spatial
+  volume, N equal to output channels and K equal to input channels times
+  filter volume. The model allows unsplit and in-place plans. A zero-size
+  external plan with an explicit null workspace uses bounded handle-private
+  scratch. Tensor UIDs bind the variant pack independently of order. A
+  handle belongs to one host thread. SDPA workspace propagation is unchanged.
+
+The GEMM model supports single-batch column-major FP16, BF16 and FP32
+operands of the same type. Workspace must be 256-byte aligned, disjoint
+from every operand and within a live allocation on the current device.
+The shim validates matrix strides, requested allocation sizes and capacity.
+Unsupported geometry, invalid bindings and insufficient storage do not
+trigger a clear. The normal virtual-memory backing policy still applies.
+
+## References
+
+- [cuBLASLt reduction schemes](https://docs.nvidia.com/cuda/archive/13.0.0/cublas/index.html#cublasltreductionscheme-t)
+- [Matrix tiling and waves](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html)
+- [Implicit GEMM convolution dimensions](https://docs.nvidia.com/deeplearning/performance/dl-performance-convolutional/index.html)
+- [CUTLASS serial split-K convolution workspace](https://github.com/NVIDIA/cutlass/blob/v4.2.1/include/cutlass/conv/device/implicit_gemm_convolution.h#L205-L251)

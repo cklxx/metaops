@@ -207,12 +207,7 @@ def test_installing_aliases_preserves_explicit_build(tmp_path, nvtx):
     assert so.stat().st_mtime_ns == original.st_mtime_ns
 
 
-def test_workspace_clear_is_nested_inside_gemm(traced, tmp_path):
-    profile = tmp_path / "workspace.tsv"
-    profile.write_text(
-        "metaops-workspace-v1 12090 9 0 78\n"
-        "EX:17:9:7:0:0:14:14:14:17:7:17:68:0:0:-1:512 S 16 8 2\n"
-    )
+def test_workspace_clear_is_nested_inside_gemm(traced):
     result = events(
         traced,
         """
@@ -220,19 +215,18 @@ h = C.c_void_p()
 assert lib.cublasCreate_v2(C.byref(h)) == 0
 a, b, c, w = (C.c_void_p() for _ in range(4))
 for ptr in (a, b, c, w):
-    assert lib.cudaMalloc(C.byref(ptr), C.c_size_t(512)) == 0
+    assert lib.cudaMalloc(C.byref(ptr), C.c_size_t(256 * 1024)) == 0
 C.memset(w, 0x5A, 512)
 assert lib.cublasSetWorkspace_v2(h, w, C.c_size_t(512)) == 0
 alpha, beta = C.c_float(1), C.c_float(0)
-assert lib.cublasGemmEx(h, 0, 0, 17, 9, 7, C.byref(alpha), a, 14, 17, b, 14, 7,
-                        C.byref(beta), c, 14, 17, 68, -1) == 0
+assert lib.cublasGemmEx(h, 0, 0, 67, 71, 1024, C.byref(alpha), a, 14, 67, b, 14, 1024,
+                        C.byref(beta), c, 14, 67, 68, -1) == 0
 # Four partial/full tiles need four 32-bit semaphores.
 assert C.string_at(w, 512) == bytes(16) + b"Z" * 496
 assert lib.cublasDestroy_v2(h) == 0
 for ptr in (a, b, c, w):
     assert lib.cudaFree(ptr) == 0
 """,
-        METAOPS_CUDA_WORKSPACE_PROFILE=str(profile),
     )
-    assert result.count("cudaMemsetAsync 8") == 1
+    assert [v for v in result if v.startswith("cudaMemsetAsync ")] == ["cudaMemsetAsync 8"]
     assert result[12:16] == ["cublasGemmEx 7", "cudaMemsetAsync 8", "exit/8", "exit/7"]

@@ -112,9 +112,9 @@ nsys profile -t nvtx env METAOPS_CUDA_NVTX=1 LD_PRELOAD="$PWD/build/libmetaops_c
 可省略返回值标记，保留全部调用区间。
 详见 [NVTX 事件格式](spec/nvtx-api-trace.md) 和 [CUDA 12/13 兼容范围](spec/transparent-cuda-compat.md)。
 
-如需模拟 cuBLAS 和 cuDNN 的工作区清零，在启动前用 `METAOPS_CUDA_WORKSPACE_PROFILE`
-指定[算子配置文件](spec/library-workspace.md)。只有匹配配置且缓冲区有效的算子才会在库调用内部执行
-`cudaMemsetAsync`。默认关闭，已有的 API 采集方式保持不变。
+metaops 根据矩阵乘和卷积的参数、工作区容量及模拟设备自动选择执行方案。
+需要串行归约时，按输出分块数清零信号量。新 shape 无需提供配置文件。
+实际厂商库的算法选择可能不同。详见[工作区初始化与支持范围](spec/library-workspace.md)。
 
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 

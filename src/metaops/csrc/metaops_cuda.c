@@ -261,8 +261,6 @@ static void metaops_dump_api_log(void) {
     }
 }
 
-static void load_workspace_rules(void);
-
 static void init_interposer(void) {
     g_hw = HW_H20;
     const char *prof = getenv("METAOPS_CUDA_PROFILE");
@@ -301,9 +299,6 @@ static void init_interposer(void) {
         if (g_device_attr_present[16]) g_hw.num_sms = g_device_attrs[16];
         if (g_device_attr_present[38]) g_hw.l2_cache_bytes = g_device_attrs[38];
     }
-    int saved_errno = errno;
-    load_workspace_rules();
-    errno = saved_errno;
     const char *memory = getenv("METAOPS_CUDA_DEVICE_TOTAL_MEMORY");
     if (memory && *memory) g_hw.total_mem_bytes = strtoull(memory, NULL, 10);
     const char *ngpu = getenv("METAOPS_CUDA_NUM_GPUS");
@@ -1859,9 +1854,7 @@ typedef struct MetaLtMatmulDesc {
     int scale_type;
     int transa;
     int transb;
-    int epilogue;
     int unsupported;
-    const void *selected_algo;
 } MetaLtMatmulDesc;
 
 static int cuda_dtype_bytes(int dt, int *is_fp8) {
@@ -1906,7 +1899,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDestroy_v2,
     (void *handle), (handle)) { free(handle); return 0; }
 METAOPS_LIBRARY(cublasStatus_t, cublasSetStream_v2,
     (void *h, cudaStream_t s), (h, s)) {
-    if (h && workspace_enabled()) {
+    if (h) {
         MetaBlasHandle *handle = h;
         *handle = (MetaBlasHandle){.stream = s};
     }
@@ -1914,7 +1907,7 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSetStream_v2,
 }
 METAOPS_LIBRARY(cublasStatus_t, cublasSetWorkspace_v2,
     (void *h, void *w, size_t sz), (h, w, sz)) {
-    if (h && workspace_enabled()) {
+    if (h) {
         MetaBlasHandle *handle = h;
         handle->workspace = w;
         handle->capacity = w ? sz : 0;
@@ -1937,10 +1930,11 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmEx,
                             const void *B, int Btype, int ldb,
                             const void *beta, void *C, int Ctype, int ldc,
                             int computeType, int algo), (h, ta, tb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo)) {
-    if (h && alpha && beta && workspace_enabled()) {
+    /* Default and tensor-op default allow the virtual device to pick a schedule. */
+    if (h && alpha && beta && (algo == -1 || algo == 99) && Atype == Btype && Btype == Ctype) {
         const MetaBlasHandle *handle = h;
-        WorkspaceGemm g = {m, n, k, ta, tb, Atype, Btype, Ctype, lda, ldb, ldc, computeType, 0, 0, algo};
-        init_gemm_workspace(&g, 0, A, B, C, handle->workspace, handle->capacity, handle->stream);
+        WorkspaceGemm g = {m, n, k, ta, tb, Atype, computeType, lda, ldb, ldc, ldc};
+        init_gemm_workspace(&g, NULL, A, B, C, C, handle->workspace, handle->capacity, handle->stream);
     }
     record_cublas_gemm(m, n, k, 1, Atype);
     return 0;
@@ -2055,39 +2049,104 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulDescSetAttribute,
     (void *desc, int attr, const void *buf, size_t sizeInBytes), (desc, attr, buf, sizeInBytes)) {
     if (desc) {
         MetaLtMatmulDesc *d = desc;
-        d->selected_algo = NULL;
         if (!buf || sizeInBytes < sizeof(int)) {
             d->unsupported = 1;
             return 0;
         }
         if (attr == 3) d->transa = *(const int *)buf; /* CUBLASLT_MATMUL_DESC_TRANSA */
         else if (attr == 4) d->transb = *(const int *)buf; /* CUBLASLT_MATMUL_DESC_TRANSB */
-        else if (attr == 7) d->epilogue = *(const int *)buf;
-        else if (attr != 8) d->unsupported = 1; /* Bias pointer is independent of workspace size. */
+        else if (attr != 7 && attr != 8) d->unsupported = 1; /* Epilogue and bias leave the grid unchanged. */
     }
     return 0;
 }
 
 METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceCreate,
-    (void **pref), (pref)) { if (pref) *pref = malloc(16); return 0; }
+    (void **pref), (pref)) {
+    if (!pref) return 7;
+    MetaLtPreference *p = calloc(1, sizeof(*p));
+    if (!p) return 3;
+    p->reductions = REDUCTION_ALL; /* default workspace budget is zero */
+    *pref = p;
+    return 0;
+}
 METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceDestroy,
     (void *pref), (pref)) { free(pref); return 0; }
 METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulPreferenceSetAttribute,
-    (void *pref, int attr, const void *buf, size_t sz), (pref, attr, buf, sz)) { (void)pref; (void)attr; (void)buf; (void)sz; return 0; }
+    (void *pref, int attr, const void *buf, size_t sz), (pref, attr, buf, sz)) {
+    MetaLtPreference *p = pref;
+    if (!p || !buf) return 7;
+    if (attr == 1) { /* MAX_WORKSPACE_BYTES */
+        if (sz != sizeof(p->max_workspace)) return 7;
+        memcpy(&p->max_workspace, buf, sz);
+    } else if (attr == 3) { /* REDUCTION_SCHEME_MASK */
+        if (sz != sizeof(p->reductions)) return 7;
+        memcpy(&p->reductions, buf, sz);
+    }
+    return 0;
+}
+
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoConfigGetAttribute,
+    (const void *algo, int attr, void *buf, size_t sz, size_t *written), (algo, attr, buf, sz, written)) {
+    WorkspacePlan plan;
+    if (!lt_read_plan(algo, &plan)) return 15;
+    uint32_t value;
+    switch (attr) {
+        case 1: value = plan.tile_id; break;
+        case 2: value = plan.slices; break;
+        case 3: value = plan.reduction; break;
+        default: return 15;
+    }
+    if (!sz && !written) return 7;
+    if (sz && (!buf || sz != sizeof(value))) return 7;
+    if (sz) memcpy(buf, &value, sz);
+    if (written) *written = sizeof(value);
+    return 0;
+}
+
+METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoConfigSetAttribute,
+    (void *algo, int attr, const void *buf, size_t sz), (algo, attr, buf, sz)) {
+    MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
+    if (!lt_read_plan(algo, &record.plan)) return 15;
+    uint32_t value;
+    if (!buf || sz != sizeof(value)) return 7;
+    memcpy(&value, buf, sz);
+    switch (attr) {
+        case 1:
+            if (!workspace_tile(value)) return 15;
+            record.plan.tile_id = value;
+            break;
+        case 2:
+            if (!value || value > INT_MAX) return 7;
+            record.plan.slices = value;
+            break;
+        case 3:
+            if (value != 0 && value != 1 && value != 2 && value != 4) return 7;
+            record.plan.reduction = value;
+            break;
+        default: return 15;
+    }
+    memcpy(algo, &record, sizeof(record));
+    return 0;
+}
 
 METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmulAlgoGetHeuristic,
     (void *lightHandle, void *opDesc, void *Adesc, void *Bdesc,
                                               void *Cdesc, void *Ddesc, void *pref, int requestedAlgoCount,
                                               void *heuristicResultsArray, int *returnAlgoCount), (lightHandle, opDesc, Adesc, Bdesc, Cdesc, Ddesc, pref, requestedAlgoCount, heuristicResultsArray, returnAlgoCount)) {
-    (void)pref;
     if (heuristicResultsArray && requestedAlgoCount > 0) {
-        /* sizeof(cublasLtMatmulHeuristicResult_t) == 96 bytes; zeroing sets state=0 (SUCCESS), workspaceSize=0 */
+        /* CUDA 12/13 cublasLtMatmulHeuristicResult_t, state = success. */
         memset(heuristicResultsArray, 0, 96);
-    }
-    if (opDesc && workspace_enabled()) {
-        MetaLtMatmulDesc *d = opDesc;
-        d->selected_algo = requestedAlgoCount > 0 && lightHandle && Adesc && Bdesc && Cdesc && Cdesc == Ddesc
-                               ? heuristicResultsArray : NULL;
+        WorkspaceGemm g;
+        if (lightHandle && lt_geometry(opDesc, Adesc, Bdesc, Cdesc, Ddesc, &g)) {
+            const MetaLtPreference *p = pref;
+            size_t budget = p ? p->max_workspace : 0;
+            MetaLtAlgo record = {.tag = METAOPS_LT_ALGO};
+            record.plan = plan_workspace(g.m, g.n, g.k, gemm_element_bytes(g.type),
+                                         accumulator_bytes(g.compute), budget, p ? p->reductions : 0);
+            size_t bytes = lt_workspace_bytes(record.plan, &g, budget);
+            memcpy(heuristicResultsArray, &record, sizeof(record));
+            memcpy((char *)heuristicResultsArray + 64, &bytes, sizeof(bytes));
+        }
     }
     if (returnAlgoCount) *returnAlgoCount = (requestedAlgoCount > 0 ? 1 : 0);
     return 0;
@@ -2112,16 +2171,11 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmul,
     }
     int64_t batch = (ld && ld->batch_count > 1) ? ld->batch_count : (la ? la->batch_count : 1);
     int dt = la ? la->cuda_dtype : 14;
-    if (lightHandle && md && algo && workspace && workspace_enabled() && !md->unsupported &&
-        alpha && beta && C == D && algo == md->selected_algo && la && lb && ld && Cdesc == Ddesc &&
-        la->batch_count == 1 && lb->batch_count == 1 && ld->batch_count == 1 &&
-        !la->nonstandard && !lb->nonstandard && !ld->nonstandard &&
-        (md->transa ? la->cols : la->rows) == ld->rows &&
-        (md->transb ? lb->cols : lb->rows) == (uint64_t)k &&
-        (md->transb ? lb->rows : lb->cols) == ld->cols) {
-        WorkspaceGemm g = {m, n, k, md->transa, md->transb, dt, lb->cuda_dtype, ld->cuda_dtype,
-                           la->ld, lb->ld, ld->ld, md->compute_type, md->scale_type, md->epilogue, 0};
-        init_gemm_workspace(&g, 1, A, B, C, workspace, workspaceSizeInBytes, stream);
+    WorkspaceGemm g;
+    WorkspacePlan plan;
+    if (lightHandle && alpha && beta && workspace && lt_geometry(md, la, lb, Cdesc, ld, &g) &&
+        (!algo || lt_read_plan(algo, &plan))) {
+        init_gemm_workspace(&g, algo ? &plan : NULL, A, B, C, D, workspace, workspaceSizeInBytes, stream);
     }
     record_cublas_gemm(m, n, k, batch, dt);
     return 0;
@@ -3299,7 +3353,7 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendDestroyDescriptor,
 METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendSetAttribute,
     (void *desc, int attrName, int attrType, int64_t elemCount, const void *arrayOfElements), (desc, attrName, attrType, elemCount, arrayOfElements)) {
     MetaCudnnDesc *d = (MetaCudnnDesc *)desc;
-    if (d && !d->rejected && workspace_enabled() && has_conv_rules &&
+    if (d && !d->rejected &&
         !conv_attribute(d, attrName, attrType, elemCount, arrayOfElements))
         d->rejected = 1;
     if (!d || !arrayOfElements || elemCount <= 0) return 0;
@@ -3377,7 +3431,7 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendGetAttribute,
             if (arr[0] && d) {
                 MetaCudnnDesc *result = arr[0];
                 result->workspace_size = d->workspace_size;
-                if (attrName == 202 && workspace_enabled() && has_conv_rules)
+                if (attrName == 202)
                     conv_heuristic_result(result, d);
             }
         }
@@ -3411,7 +3465,7 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendGetAttribute,
 METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendExecute,
     (void *handle, void *executionPlan, void *variantPack), (handle, executionPlan, variantPack)) {
     record_api_call("cudnnBackendExecute");
-    if (workspace_enabled() && has_conv_rules) init_conv_workspace(handle, executionPlan, variantPack);
+    init_conv_workspace(handle, executionPlan, variantPack);
     record_kernel_launch(25.0);
     return 0;
 }
