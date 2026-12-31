@@ -1,11 +1,27 @@
 static __thread CUcontext vendor_ctx_stack[64];
 static __thread unsigned vendor_ctx_depth;
+
 /* Additional driver entry points required by vendor host planning.
  * Exporting an unsupported symbol never makes its invocation succeed. */
+static int vendor_current_context_valid(void) {
+    ensure_init();
+    return !t_context_detached && t_current_device >= 0 && t_current_device < g_num_gpus;
+}
 METAOPS_API(CUresult, cuCtxGetLimit, 1, (size_t *value, int limit), (value, limit)) {
     if (!value)
         return 1;
+    if (!vendor_current_context_valid())
+        return 201; /* CUDA_ERROR_INVALID_CONTEXT */
     switch (limit) {
+    case 1: /* CU_LIMIT_PRINTF_FIFO_SIZE */
+        if (!g_printf_fifo_limit)
+            return 2;
+        pthread_mutex_lock(&g_state_mu);
+        *value = g_printf_fifo_limit[t_current_device];
+        pthread_mutex_unlock(&g_state_mu);
+        if (!*value)
+            *value = 1u << 20;
+        break;
     case 5:
         *value = 32;
         break; /* L2 fetch granularity hint */
@@ -18,6 +34,21 @@ METAOPS_API(CUresult, cuCtxGetLimit, 1, (size_t *value, int limit), (value, limi
     default:
         return 801;
     }
+    return 0;
+}
+METAOPS_API(CUresult, cuCtxSetLimit, 1,
+    (int limit, size_t value), (limit, value)) {
+    if (limit != 1)
+        return 801; /* CUDA_ERROR_NOT_SUPPORTED */
+    if (!value)
+        return 1;
+    if (!vendor_current_context_valid())
+        return 201; /* CUDA_ERROR_INVALID_CONTEXT */
+    if (!g_printf_fifo_limit)
+        return 2;
+    pthread_mutex_lock(&g_state_mu);
+    g_printf_fifo_limit[t_current_device] = value;
+    pthread_mutex_unlock(&g_state_mu);
     return 0;
 }
 METAOPS_API(CUresult, cuCtxPopCurrent, 1, (void **ctx), (ctx)) {
@@ -248,11 +279,7 @@ METAOPS_API(CUresult, cuMemHostGetDevicePointer_v2, 1, (CUdeviceptr * out, void 
             (out, ptr, flags)) {
     if (!out || !ptr || flags)
         return 1;
-    pthread_mutex_lock(&g_state_mu);
-    VAlloc *allocation = find_alloc_containing_locked(ptr);
-    int valid = allocation && allocation->is_host;
-    pthread_mutex_unlock(&g_state_mu);
-    if (!valid)
+    if (!has_host_alias(ptr))
         return 1;
     *out = (uintptr_t)ptr;
     return 0;
@@ -272,8 +299,6 @@ static void *vendor_driver_symbol(const char *name) {
         return (void *)cuMemcpyHtoD_v2;
     if (!strcmp(name, "cuMemcpyDtoH"))
         return (void *)cuMemcpyDtoH_v2;
-    if (!strcmp(name, "cuCtxGetLimit"))
-        return (void *)cuCtxGetLimit;
     if (!strcmp(name, "cuCtxPopCurrent"))
         return (void *)cuCtxPopCurrent;
     if (!strcmp(name, "cuCtxPopCurrent_v2"))

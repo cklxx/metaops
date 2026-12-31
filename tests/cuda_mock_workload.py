@@ -67,6 +67,8 @@ def workload(barrier):
     call("cudaMallocAsync", ref(device_ptr), size_t(64), None)
     call("cudaFreeAsync", device_ptr, None)
     call("cudaHostAlloc", ref(host_ptr), size_t(64), 0)
+    call("cudaHostGetDevicePointer", ref(pointer), host_ptr, 0)
+    assert pointer.value == host_ptr.value
     call("cudaFreeHost", host_ptr)
     call("cudaMallocHost", ref(host_ptr), size_t(64))
     call("cudaHostRegister", host_ptr, size_t(64), 0)
@@ -150,6 +152,9 @@ def workload(barrier):
     call("cuStreamGetCtx", None, ref(pointer))
     call("cuCtxSetCurrent", pointer)
     call("cuCtxGetDevice", ref(integer))
+    call("cuCtxSetLimit", 1, size_t(2 << 20))
+    call("cuCtxGetLimit", ref(size), 1)
+    assert size.value == 2 << 20
     call("cuCtxSynchronize")
     call("cuGetErrorString", 0, ref(text))
     call("cuGetErrorName", 0, ref(text))
@@ -242,6 +247,8 @@ def workload(barrier):
             call(name, *([None] * 8), result=400)
         elif name in ("cuStreamSynchronize", "cuMemcpyDtoH_v2", "cuMemcpyHtoD_v2"):
             call(name, *([None] * 8))
+        elif name == "cuCtxSetLimit":
+            call(name, 1, size_t(0), result=1)
         elif name in invalid:
             call(name, *([None] * 8), result=1)
         elif name in ("cuLibraryUnload", "cuKernelSetAttribute", "cuMemsetD8Async"):

@@ -111,6 +111,8 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static HwSpec g_hw;
 static int g_num_gpus = 8;
+/* Model the printf FIFO limit per primary context without allocating a FIFO. */
+static size_t *g_printf_fifo_limit;
 static int g_vendor_lt;
 static int g_vendor_blas, g_vendor_dnn, g_vendor_driver;
 static size_t g_small_limit = 4ULL * 1024ULL * 1024ULL;
@@ -337,6 +339,7 @@ static void init_interposer(void) {
     const char *ngpu = getenv("METAOPS_CUDA_NUM_GPUS");
     if (metaops_tcp_enabled() && getenv("METAOPS_VISIBLE_GPUS")) ngpu = getenv("METAOPS_VISIBLE_GPUS");
     if (ngpu && atoi(ngpu) > 0) g_num_gpus = atoi(ngpu);
+    g_printf_fifo_limit = calloc((size_t)g_num_gpus, sizeof(*g_printf_fifo_limit));
     const char *slim = getenv("METAOPS_CUDA_SMALL_BACK_LIMIT");
     if (slim && atol(slim) >= 0) g_small_limit = (size_t)atol(slim);
     const char *clim = getenv("METAOPS_CUDA_CTRL_COPY_LIMIT");
@@ -882,6 +885,27 @@ METAOPS_API(cudaError_t, cudaMallocHost, 2,
     (void **ptr, size_t size), (ptr, size)) { return metaops_impl_cudaHostAlloc(ptr, size, 0); }
 METAOPS_API(cudaError_t, cudaFreeHost, 2,
     (void *ptr), (ptr)) { vmem_free(ptr); return 0; }
+
+/* Only live host allocations tracked by the shim have a simulated UVA alias. */
+static int has_host_alias(const void *ptr) {
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *allocation = find_alloc_containing_locked(ptr);
+    int valid = allocation && allocation->is_host;
+    pthread_mutex_unlock(&g_state_mu);
+    return valid;
+}
+
+METAOPS_API(cudaError_t, cudaHostGetDevicePointer, 2,
+    (void **device, void *host, unsigned int flags), (device, host, flags)) {
+    record_api_call("cudaHostGetDevicePointer");
+    if (!device || !host || flags != 0) return 1;
+    *device = NULL;
+    ensure_init();
+    if (!has_host_alias(host)) return 1;
+    *device = host;
+    return 0;
+}
+
 METAOPS_API(cudaError_t, cudaHostRegister, 2,
     (void *ptr, size_t size, unsigned int flags), (ptr, size, flags)) { (void)ptr; (void)size; (void)flags; return 0; }
 METAOPS_API(cudaError_t, cudaHostUnregister, 2,
@@ -2013,6 +2037,8 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuCtxGetCurrent") == 0) return (void *)cuCtxGetCurrent;
     if (strcmp(sym, "cuCtxSetCurrent") == 0) return (void *)cuCtxSetCurrent;
     if (strcmp(sym, "cuCtxGetDevice") == 0) return (void *)cuCtxGetDevice;
+    if (strcmp(sym, "cuCtxGetLimit") == 0) return (void *)cuCtxGetLimit;
+    if (strcmp(sym, "cuCtxSetLimit") == 0) return (void *)cuCtxSetLimit;
     if (strcmp(sym, "cuCtxSynchronize") == 0) return (void *)cuCtxSynchronize;
     if ((strcmp(sym, "cuMemAlloc") == 0 || strcmp(sym, "cuMemAlloc_v2") == 0)) return (void *)cuMemAlloc_v2;
     if ((strcmp(sym, "cuMemFree") == 0 || strcmp(sym, "cuMemFree_v2") == 0)) return (void *)cuMemFree_v2;

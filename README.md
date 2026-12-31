@@ -91,6 +91,8 @@ metaops build-cuda-shim
 metaops cuda-run --gpu h20 --num-gpus 8 -- python your_cuda_workload.py
 ```
 
+在默认控制面模式下，二维浮点 CUDA 张量沿最后一维执行 `argmax` 时，Zero-GPU 保留原生算子调用，并将拦截器托管的小型输出写为占位索引 `0`。输出大小受 `METAOPS_CUDA_CONTROL_PLANE_MAX_BYTES` 限制（默认 64 KiB）。这样可以保留 PyTorch 的显存分配缓存，避免贪心解码把复用内存中的旧值当作 token ID。占位索引仅用于执行流程仿真，无法验证生成内容或预测自然停词。
+
 在脚本内可直接通过 `get_cuda_interposer_stats()` 读取底层拦截计数与仿真耗时：
 
 ```python

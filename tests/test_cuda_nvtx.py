@@ -31,8 +31,9 @@ def test_public_entry_inventory():
         r"^(?:cudaError_t|CUresult|const char \*)\s*(?:cuda\w+|cu[A-Z]\w*)\s*\(", source, re.MULTILINE
     )
     entries = entry_names(source)
-    assert len(entries) == 137
-    assert len({n for n in entries if n.startswith("cuda")}) == 82
+    entries |= entry_names((ROOT / "src/metaops/csrc/metaops_vendor_driver.h").read_text())
+    assert len({n for n in entries if n.startswith("cuda")}) == 83
+    assert len({n for n in entries if not n.startswith("cuda")}) == 120
 
 
 def test_capture_off_preserves_errno(tmp_path):

@@ -23,8 +23,9 @@ Design (targeted Python wrappers, NO global `TorchDispatchMode` by default):
     re-entry frames into CPython's interpreter frame chain. By default,
     `install_control_plane_fallback()` instead wraps only the targeted control-plane `torch.*`
     functions and `torch.Tensor.*` methods/operators in Python:
-      - Non-CUDA, float/bf16, and large (> 64 KiB) tensors short-circuit immediately to the
-        original C implementation.
+      - Non-CUDA, floating-point, and large (> 64 KiB) tensors normally go straight to
+        the original implementation. For floating row argmax, only the small index output
+        gets a deterministic placeholder after the native launch.
       - Custom namespaces (`flashinfer`, `sgl_kernel`, `vllm`, `megatron`, etc.) are never
         intercepted.
       - Legacy global `TorchDispatchMode` (`SmallControlPlaneMode`) remains available via
@@ -380,6 +381,30 @@ def _scan_cuda_tensors(
     return True, target_dev
 
 
+def _is_float_row_argmax(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    x = args[0] if args else kwargs.get("input")
+    dim = args[1] if len(args) > 1 else kwargs.get("dim")
+    return (
+        type(x) is torch.Tensor
+        and x.is_cuda
+        and x.ndim == 2
+        and x.is_floating_point()
+        and type(dim) is int
+        and dim in (-1, 1)
+    )
+
+
+def _materialize_argmax_index(result: torch.Tensor, max_bytes: int) -> torch.Tensor:
+    """Seed a valid index for greedy decoding after the timing-only CUDA launch."""
+    # The allocator may recycle an old token or arbitrary bits. Only touch the
+    # small result owned by the interposer, never the simulated logits.
+    if type(result) is torch.Tensor and result.is_cuda and _tensor_nbytes(result) <= max_bytes:
+        view = _direct_cpu_view(result)
+        if view is not None:
+            view.zero_()
+    return result
+
+
 def _has_tensor_or_list_index(idx: Any) -> bool:
     if isinstance(idx, (torch.Tensor, list)):
         return True
@@ -429,6 +454,9 @@ class SmallControlPlaneMode(TorchDispatchMode):
         ns, base_name = op_name.split("::", 1)
         if ns != "aten" or base_name not in _CONTROL_PLANE_OPS:
             return func(*args, **kwargs)
+
+        if base_name == "argmax" and _is_float_row_argmax(args, kwargs):
+            return _materialize_argmax_index(func(*args, **kwargs), self.max_bytes)
 
         flat_args, _ = tree_flatten((args, kwargs))
         cuda_tensors: list[torch.Tensor] = []
@@ -782,6 +810,8 @@ def _wrap_torch_tensor_op(name: str, orig: Callable[..., Any], max_bytes: int) -
             or getattr(_tls, "in_cp", False)
         ):
             return orig(*args, **kwargs)
+        if name == "argmax" and _is_float_row_argmax(args, kwargs):
+            return _materialize_argmax_index(orig(*args, **kwargs), max_bytes)
         should, target_dev = _scan_cuda_tensors(
             args, kwargs, max_bytes, allow_tiny_float=allow_tiny_float
         )
@@ -837,6 +867,8 @@ def _wrap_tensor_method(name: str, orig: Callable[..., Any], max_bytes: int) -> 
             or not self.is_cuda
         ):
             return orig(self, *args, **kwargs)
+        if name == "argmax" and _is_float_row_argmax((self, *args), kwargs):
+            return _materialize_argmax_index(orig(self, *args, **kwargs), max_bytes)
         if self.dtype not in _INTEGER_OR_BOOL_DTYPES:
             if not (allow_tiny_float and self.numel() <= 8):
                 return orig(self, *args, **kwargs)
